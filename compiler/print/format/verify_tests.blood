@@ -1,0 +1,29 @@
+namespace blood.print.format;
+
+test "verify accepts whitespace-only layout changes and rejects changed tokens or comments" {
+    let src = "fn f() {\n    let x = 1\n    x + 2\n}\n"
+    assert verify_candidate(src, "fn f() {\n    let x = 1\n    x + 2\n}\n") is Option.None
+    assert verify_candidate(src, "fn f()\n{\n    let x = 1\n    x + 2\n}\n") is Option.None
+    assert verify_candidate(src, "fn f() {\n    let y = 1\n    x + 2\n}\n") is Option.Some(FormatRefusal.TokensChanged)
+    assert verify_candidate(src, "fn f() {\n    let x = 1 // note\n    x + 2\n}\n") is Option.Some(FormatRefusal.TokensChanged)
+    assert verify_candidate("fn f() { let x = 1 }\n", "fn f() { let x = 1 }\n") is Option.None
+    assert verify_candidate("fn f(\n", "fn f(\n") is Option.Some(FormatRefusal.ParseError { .. })
+}
+
+test "verify rejects a newline change that changes the parsed structure" {
+    // Same tokens: `let x = 1 - 2` (one binding) vs `let x = 1` then expression `-2` (two statements).
+    let two_statements = "fn f() {\n    let x = 1\n    -2\n}\n"
+    let one_statement = "fn f() {\n    let x = 1 - 2\n}\n"
+    assert verify_candidate(two_statements, one_statement) is Option.Some(FormatRefusal.SyntaxChanged)
+    assert verify_candidate(one_statement, two_statements) is Option.Some(FormatRefusal.SyntaxChanged)
+}
+
+test "verify compares surfaces structurally, ignoring spans and doc offsets" {
+    let a = "/// docs\nfn f(x: u64) -> u64 {\n    x + 1\n}\n"
+    let b = "/// docs\nfn f(\n    x: u64\n) -> u64 {\n    x + 1\n}\n"
+    assert verify_candidate(a, b) is Option.None
+    // Same tokens and same tree, doc offset shifted by the extra line breaks above.
+    let shifted = "  /// docs\nfn f(x: u64) -> u64 {\n    x + 1\n}\n"
+    assert verify_candidate(a, shifted) is Option.None
+}
+

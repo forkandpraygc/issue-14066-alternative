@@ -1,0 +1,745 @@
+/// Candidate verification for the source formatter: a candidate is accepted only when it keeps
+/// the exact token and comment sequence and the same parsed structure as the input.
+namespace blood.print.format;
+
+/// Why a formatter candidate was refused. `NotIdempotent` and `InvalidRange` belong to callers;
+/// verification itself produces the first four.
+@derive(Copy, std.Eq)
+pub enum FormatRefusal {
+    LexError { at: u64 },
+    ParseError { at: u64 },
+    TokensChanged,
+    SyntaxChanged,
+    NotIdempotent,
+    InvalidRange,
+}
+
+/// `None` when `candidate` is a verified layout of `src`, otherwise the first failing refusal.
+pub fn verify_candidate(src: str, candidate: str) -> Option<FormatRefusal> {
+    let src_lex = try { blood.lex_format(src)? } catch {
+        blood.Rejected { diags } => return Option.Some(FormatRefusal.LexError { at: first_diag_at(diags) })
+    }
+    let cand_lex = try { blood.lex_format(candidate)? } catch {
+        blood.Rejected { diags } => return Option.Some(FormatRefusal.LexError { at: first_diag_at(diags) })
+    }
+    if !same_lex_items(src_lex.items, cand_lex.items) {
+        return Option.Some(FormatRefusal.TokensChanged)
+    }
+    let src_surface = try { blood.parse(src)? } catch {
+        blood.Rejected { diags } => return Option.Some(FormatRefusal.ParseError { at: first_diag_at(diags) })
+    }
+    let cand_surface = try { blood.parse(candidate)? } catch {
+        blood.Rejected { diags } => return Option.Some(FormatRefusal.ParseError { at: first_diag_at(diags) })
+    }
+    let pair = Compare {
+        a: src_surface,
+        b: cand_surface,
+        a_tokens: token_starts(src_lex),
+        b_tokens: token_starts(cand_lex),
+    }
+    if !same_surface(pair) {
+        return Option.Some(FormatRefusal.SyntaxChanged)
+    }
+    Option.None
+}
+
+/// The offset of the first diagnostic, or zero when the refusal carried none.
+priv fn first_diag_at(diags: Vec<blood.Diag>) -> u64 {
+    if diags.len() == 0u64 { 0u64 } else { blood.parse_offset(diags[0]).to_u64() }
+}
+
+/// The source offsets of significant tokens only (comments do not count).
+priv fn token_starts(lex: blood.FormatLex) -> Vec<u32> {
+    let starts: Vec<u32> = []
+    for it in lex.items {
+        match it.kind {
+            blood.FormatLexItemKind.Token { .. } => starts.push(it.span.lo),
+            blood.FormatLexItemKind.LineComment => (),
+            blood.FormatLexItemKind.DocComment => (),
+        }
+    }
+    starts
+}
+
+/// Token and comment items must match on kind and exact text; spacing and line flags may change.
+priv fn same_lex_items(a: Vec<blood.FormatLexItem>, b: Vec<blood.FormatLexItem>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !(a[i].kind == b[i].kind) || a[i].text != b[i].text { return false }
+    }
+    true
+}
+
+/// Both parsed trees plus the significant-token offsets used to anchor docs.
+priv struct Compare {
+    priv a: blood.Surface,
+    priv b: blood.Surface,
+    priv a_tokens: Vec<u32>,
+    priv b_tokens: Vec<u32>,
+}
+
+/// Ordinal index of the first significant token at or after `target`, or the token count.
+priv fn doc_anchor(starts: Vec<u32>, target: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = starts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if starts[mid] < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn same_surface(c: Compare) -> bool {
+    if c.a.ns != c.b.ns { return false }
+    if !same_docs(c) { return false }
+    if !same_items(c, c.a.items, c.b.items) { return false }
+    if c.a.members.len() != c.b.members.len() { return false }
+    if c.a.scopes.len() != c.b.scopes.len() { return false }
+    for i in 0..c.a.scopes.len() {
+        if c.a.scopes[i].ns != c.b.scopes[i].ns { return false }
+    }
+    c.a.exprs.len() == c.b.exprs.len()
+        && c.a.types.len() == c.b.types.len()
+        && c.a.pats.len() == c.b.pats.len()
+}
+
+priv fn same_docs(c: Compare) -> bool {
+    if c.a.docs.len() != c.b.docs.len() { return false }
+    for i in 0..c.a.docs.len() {
+        let da = c.a.docs[i]
+        let db = c.b.docs[i]
+        if da.text != db.text { return false }
+        if doc_anchor(c.a_tokens, da.target) != doc_anchor(c.b_tokens, db.target) { return false }
+    }
+    true
+}
+
+priv fn same_items(c: Compare, a: Vec<blood.SurfaceItem>, b: Vec<blood.SurfaceItem>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !same_item(c, a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn same_item(c: Compare, a: blood.SurfaceItem, b: blood.SurfaceItem) -> bool {
+    same_opt_str(a.intrinsic, b.intrinsic)
+        && same_opt_symbol(a.extern_binding, b.extern_binding)
+        && a.name == b.name
+        && same_item_kind(c, a.kind, b.kind)
+        && a.private_item == b.private_item
+        && a.vis == b.vis
+        && same_attrs(c, a.attrs, b.attrs)
+        && same_contracts(c, a.contracts, b.contracts)
+        && a.ns == b.ns
+        && same_generics(c, a.generics, b.generics)
+        && a.ownership == b.ownership
+        && same_opt_strs(a.from_clause, b.from_clause)
+        && a.local_companion == b.local_companion
+}
+
+priv fn same_opt_symbol(a: Option<blood.SurfaceSymbol>, b: Option<blood.SurfaceSymbol>) -> bool {
+    match (a, b) {
+        (Option.Some(x), Option.Some(y)) => x.name == y.name
+            && same_opt_u8(x.variadic_from, y.variadic_from)
+            && x.ptr_params == y.ptr_params,
+        (Option.None, Option.None) => true,
+        _ => false,
+    }
+}
+
+priv fn same_opt_u8(a: Option<u8>, b: Option<u8>) -> bool {
+    match (a, b) {
+        (Option.Some(x), Option.Some(y)) => x == y,
+        (Option.None, Option.None) => true,
+        _ => false,
+    }
+}
+
+priv fn same_opt_u64(a: Option<u64>, b: Option<u64>) -> bool {
+    match (a, b) {
+        (Option.Some(x), Option.Some(y)) => x == y,
+        (Option.None, Option.None) => true,
+        _ => false,
+    }
+}
+
+priv fn same_opt_str(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (Option.Some(x), Option.Some(y)) => x == y,
+        (Option.None, Option.None) => true,
+        _ => false,
+    }
+}
+
+priv fn same_opt_strs(a: Option<Vec<str>>, b: Option<Vec<str>>) -> bool {
+    match (a, b) {
+        (Option.Some(x), Option.Some(y)) => same_strs(x, y),
+        (Option.None, Option.None) => true,
+        _ => false,
+    }
+}
+
+priv fn same_strs(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn same_item_kind(c: Compare, a: blood.SurfaceItemKind, b: blood.SurfaceItemKind) -> bool {
+    match (a, b) {
+        (blood.SurfaceItemKind.Fn { generics: ga, params: pa, ret: ra, needs_row: na, fails_row: fa, body: ba },
+         blood.SurfaceItemKind.Fn { generics: gb, params: pb, ret: rb, needs_row: nb, fails_row: fb, body: bb }) => {
+            same_generics(c, ga, gb) && same_params(c, pa, pb) && same_opt_ty(c, ra, rb)
+                && same_opt_ty_ids(c, na, nb) && same_fails_row(c, fa, fb) && same_expr(c, ba, bb)
+        }
+        (blood.SurfaceItemKind.Struct { fields: fa }, blood.SurfaceItemKind.Struct { fields: fb }) => {
+            same_fields(c, fa, fb)
+        }
+        (blood.SurfaceItemKind.Enum { variants: va }, blood.SurfaceItemKind.Enum { variants: vb }) => {
+            same_variants(c, va, vb)
+        }
+        (blood.SurfaceItemKind.Const { ty: ta, value: va }, blood.SurfaceItemKind.Const { ty: tb, value: vb }) => {
+            same_type(c, ta, tb) && same_expr(c, va, vb)
+        }
+        (blood.SurfaceItemKind.Test { params: pa, body: ba, is_prop: ia, guard: ga },
+         blood.SurfaceItemKind.Test { params: pb, body: bb, is_prop: ib, guard: gb }) => {
+            same_params(c, pa, pb) && same_expr(c, ba, bb) && ia == ib && same_opt_expr(c, ga, gb)
+        }
+        (blood.SurfaceItemKind.Sig { generics: ga, params: pa, ret: ra, needs_row: na, fails_row: fa },
+         blood.SurfaceItemKind.Sig { generics: gb, params: pb, ret: rb, needs_row: nb, fails_row: fb }) => {
+            same_generics(c, ga, gb) && same_params(c, pa, pb) && same_opt_ty(c, ra, rb)
+                && same_opt_ty_ids(c, na, nb) && same_fails_row(c, fa, fb)
+        }
+        (blood.SurfaceItemKind.Trait { generics: ga, members: ma },
+         blood.SurfaceItemKind.Trait { generics: gb, members: mb }) => {
+            same_generics(c, ga, gb) && same_member_ids(c, ma, mb)
+        }
+        (blood.SurfaceItemKind.Service { members: ma, shareable: sa, default_layer: da },
+         blood.SurfaceItemKind.Service { members: mb, shareable: sb, default_layer: db }) => {
+            same_member_ids(c, ma, mb) && sa == sb && same_opt_ty(c, da, db)
+        }
+        (blood.SurfaceItemKind.Layer { params: pa, services: sa, needs_row: na, fails_row: fa, members: ma, forward: _ },
+         blood.SurfaceItemKind.Layer { params: pb, services: sb, needs_row: nb, fails_row: fb, members: mb, forward: _ }) => {
+            same_params(c, pa, pb) && same_ty_ids(c, sa, sb) && same_opt_ty_ids(c, na, nb)
+                && same_fails_row(c, fa, fb) && same_member_ids(c, ma, mb)
+        }
+        (blood.SurfaceItemKind.LayerLet { ty: ta, value: va },
+         blood.SurfaceItemKind.LayerLet { ty: tb, value: vb }) => {
+            same_type(c, ta, tb) && same_expr(c, va, vb)
+        }
+        (blood.SurfaceItemKind.Bundle { items: ia }, blood.SurfaceItemKind.Bundle { items: ib }) => {
+            same_ty_ids(c, ia, ib)
+        }
+        (blood.SurfaceItemKind.Impl { generics: ga, trait_ty: ta, for_ty: fa, members: ma },
+         blood.SurfaceItemKind.Impl { generics: gb, trait_ty: tb, for_ty: fb, members: mb }) => {
+            same_generics(c, ga, gb) && same_type(c, ta, tb) && same_type(c, fa, fb)
+                && same_member_ids(c, ma, mb)
+        }
+        (blood.SurfaceItemKind.DerivedImpl { generics: ga, trait_ty: ta, for_ty: fa },
+         blood.SurfaceItemKind.DerivedImpl { generics: gb, trait_ty: tb, for_ty: fb }) => {
+            same_generics(c, ga, gb) && same_type(c, ta, tb) && same_type(c, fa, fb)
+        }
+        (blood.SurfaceItemKind.Alias { ty: ta, rule: ra }, blood.SurfaceItemKind.Alias { ty: tb, rule: rb }) => {
+            same_type(c, ta, tb) && same_opt_expr(c, ra, rb)
+        }
+        (blood.SurfaceItemKind.Cleanup { kind: ka, action: aa },
+         blood.SurfaceItemKind.Cleanup { kind: kb, action: ab }) => {
+            ka == kb && same_expr(c, aa, ab)
+        }
+        _ => false,
+    }
+}
+
+priv fn same_fails_row(c: Compare, a: blood.FailsRow, b: blood.FailsRow) -> bool {
+    match (a, b) {
+        (blood.FailsRow.None, blood.FailsRow.None) => true,
+        (blood.FailsRow.Declared { errors: ea }, blood.FailsRow.Declared { errors: eb }) => same_ty_ids(c, ea, eb),
+        (blood.FailsRow.Forwarded { errors: ea }, blood.FailsRow.Forwarded { errors: eb }) => same_ty_ids(c, ea, eb),
+        _ => false,
+    }
+}
+
+priv fn same_attrs(c: Compare, a: Vec<blood.SurfaceAttr>, b: Vec<blood.SurfaceAttr>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].path != b[i].path || a[i].has_parens != b[i].has_parens { return false }
+        if !same_attr_args(c, a[i].args, b[i].args) { return false }
+    }
+    true
+}
+
+priv fn same_attr_args(c: Compare, a: Vec<blood.SurfaceAttrArg>, b: Vec<blood.SurfaceAttrArg>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].key != b[i].key || !same_expr(c, a[i].value, b[i].value) { return false }
+    }
+    true
+}
+
+priv fn same_contracts(c: Compare, a: Vec<blood.SurfaceContract>, b: Vec<blood.SurfaceContract>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].promise != b[i].promise || !same_expr(c, a[i].cond, b[i].cond) { return false }
+    }
+    true
+}
+
+priv fn same_params(c: Compare, a: Vec<blood.SurfaceParam>, b: Vec<blood.SurfaceParam>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].binder != b[i].binder { return false }
+        if !same_type(c, a[i].ty, b[i].ty) || !same_attrs(c, a[i].attrs, b[i].attrs) { return false }
+        if !same_opt_expr(c, a[i].default, b[i].default) { return false }
+    }
+    true
+}
+
+priv fn same_generics(c: Compare, a: Vec<blood.SurfaceGeneric>, b: Vec<blood.SurfaceGeneric>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name { return false }
+        if !same_ty_ids(c, a[i].bounds, b[i].bounds) { return false }
+        if !same_ty_ids(c, a[i].relaxed, b[i].relaxed) { return false }
+        if !same_opt_ty(c, a[i].default, b[i].default) { return false }
+    }
+    true
+}
+
+priv fn same_fields(c: Compare, a: Vec<blood.SurfaceField>, b: Vec<blood.SurfaceField>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].private != b[i].private || a[i].vis != b[i].vis { return false }
+        if !same_type(c, a[i].ty, b[i].ty) || !same_opt_expr(c, a[i].default, b[i].default) { return false }
+        if !same_attrs(c, a[i].attrs, b[i].attrs) { return false }
+    }
+    true
+}
+
+priv fn same_variants(c: Compare, a: Vec<blood.SurfaceVariant>, b: Vec<blood.SurfaceVariant>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].private != b[i].private || a[i].vis != b[i].vis { return false }
+        if !same_fields(c, a[i].fields, b[i].fields) || !same_attrs(c, a[i].attrs, b[i].attrs) { return false }
+    }
+    true
+}
+
+priv fn same_member_ids(c: Compare, a: Vec<blood.SurfaceMemberId>, b: Vec<blood.SurfaceMemberId>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ia = a[i].index()
+        let ib = b[i].index()
+        if ia >= c.a.members.len() || ib >= c.b.members.len() { return false }
+        if !same_item(c, c.a.members[ia], c.b.members[ib]) { return false }
+    }
+    true
+}
+
+priv fn same_ty_ids(c: Compare, a: Vec<blood.SurfaceTyId>, b: Vec<blood.SurfaceTyId>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !same_type(c, a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn same_opt_ty_ids(c: Compare, a: Option<Vec<blood.SurfaceTyId>>, b: Option<Vec<blood.SurfaceTyId>>) -> bool {
+    match (a, b) {
+        (Option.Some(x), Option.Some(y)) => same_ty_ids(c, x, y),
+        (Option.None, Option.None) => true,
+        _ => false,
+    }
+}
+
+priv fn same_opt_ty(c: Compare, a: Option<blood.SurfaceTyId>, b: Option<blood.SurfaceTyId>) -> bool {
+    match (a, b) {
+        (Option.Some(x), Option.Some(y)) => same_type(c, x, y),
+        (Option.None, Option.None) => true,
+        _ => false,
+    }
+}
+
+priv fn same_opt_expr(c: Compare, a: Option<blood.SurfaceExprId>, b: Option<blood.SurfaceExprId>) -> bool {
+    match (a, b) {
+        (Option.Some(x), Option.Some(y)) => same_expr(c, x, y),
+        (Option.None, Option.None) => true,
+        _ => false,
+    }
+}
+
+priv fn same_expr(c: Compare, a: blood.SurfaceExprId, b: blood.SurfaceExprId) -> bool {
+    let ia = a.index()
+    let ib = b.index()
+    if ia >= c.a.exprs.len() || ib >= c.b.exprs.len() { return false }
+    same_expr_kind(c, c.a.exprs[ia].kind, c.b.exprs[ib].kind)
+}
+
+priv fn same_expr_ids(c: Compare, a: Vec<blood.SurfaceExprId>, b: Vec<blood.SurfaceExprId>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !same_expr(c, a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn same_expr_kind(c: Compare, a: blood.SurfaceExprKind, b: blood.SurfaceExprKind) -> bool {
+    match (a, b) {
+        (blood.SurfaceExprKind.Lit { spelling: sa }, blood.SurfaceExprKind.Lit { spelling: sb }) => sa == sb,
+        (blood.SurfaceExprKind.Format { spelling: sa, parts: pa },
+         blood.SurfaceExprKind.Format { spelling: sb, parts: pb }) => {
+            sa == sb && same_string_parts(c, pa, pb)
+        }
+        (blood.SurfaceExprKind.TaggedFormat { tag: ta, spelling: sa, parts: pa },
+         blood.SurfaceExprKind.TaggedFormat { tag: tb, spelling: sb, parts: pb }) => {
+            same_expr(c, ta, tb) && sa == sb && same_string_parts(c, pa, pb)
+        }
+        (blood.SurfaceExprKind.Path { name: na }, blood.SurfaceExprKind.Path { name: nb }) => na == nb,
+        (blood.SurfaceExprKind.Pinned { name: na, pin: pa }, blood.SurfaceExprKind.Pinned { name: nb, pin: pb }) => {
+            na == nb && pa == pb
+        }
+        (blood.SurfaceExprKind.Unary { op: oa, operand: va },
+         blood.SurfaceExprKind.Unary { op: ob, operand: vb }) => {
+            oa == ob && same_expr(c, va, vb)
+        }
+        (blood.SurfaceExprKind.Binary { op: oa, lhs: la, rhs: ra },
+         blood.SurfaceExprKind.Binary { op: ob, lhs: lb, rhs: rb }) => {
+            oa == ob && same_expr(c, la, lb) && same_expr(c, ra, rb)
+        }
+        (blood.SurfaceExprKind.Field { base: ba, name: na },
+         blood.SurfaceExprKind.Field { base: bb, name: nb }) => {
+            same_expr(c, ba, bb) && na == nb
+        }
+        (blood.SurfaceExprKind.Call { callee: ca, type_args: ta, args: aa },
+         blood.SurfaceExprKind.Call { callee: cb, type_args: tb, args: ab }) => {
+            same_expr(c, ca, cb) && same_ty_ids(c, ta, tb) && same_args(c, aa, ab)
+        }
+        (blood.SurfaceExprKind.DotCall { recv: ra, member: ma, member_hi: _, type_args: ta, args: aa },
+         blood.SurfaceExprKind.DotCall { recv: rb, member: mb, member_hi: _, type_args: tb, args: ab }) => {
+            same_expr(c, ra, rb) && ma == mb && same_ty_ids(c, ta, tb) && same_args(c, aa, ab)
+        }
+        (blood.SurfaceExprKind.Index { base: ba, index: ia },
+         blood.SurfaceExprKind.Index { base: bb, index: ib }) => {
+            same_expr(c, ba, bb) && same_expr(c, ia, ib)
+        }
+        (blood.SurfaceExprKind.ByteSlice { base: ba, lo: la, hi: ha },
+         blood.SurfaceExprKind.ByteSlice { base: bb, lo: lb, hi: hb }) => {
+            same_expr(c, ba, bb) && same_opt_expr(c, la, lb) && same_opt_expr(c, ha, hb)
+        }
+        (blood.SurfaceExprKind.Is { value: va, pat: pa },
+         blood.SurfaceExprKind.Is { value: vb, pat: pb }) => {
+            same_expr(c, va, vb) && same_pat(c, pa, pb)
+        }
+        (blood.SurfaceExprKind.Closure { params: pa, ret: ra, body: ba },
+         blood.SurfaceExprKind.Closure { params: pb, ret: rb, body: bb }) => {
+            same_closure_params(c, pa, pb) && same_opt_ty(c, ra, rb) && same_expr(c, ba, bb)
+        }
+        (blood.SurfaceExprKind.Provide { items: ia, body: ba },
+         blood.SurfaceExprKind.Provide { items: ib, body: bb }) => {
+            same_args(c, ia, ib) && same_expr(c, ba, bb)
+        }
+        (blood.SurfaceExprKind.Applied { base: ba, type_args: ta },
+         blood.SurfaceExprKind.Applied { base: bb, type_args: tb }) => {
+            same_expr(c, ba, bb) && same_ty_ids(c, ta, tb)
+        }
+        (blood.SurfaceExprKind.Return { value: va }, blood.SurfaceExprKind.Return { value: vb }) => {
+            same_opt_expr(c, va, vb)
+        }
+        (blood.SurfaceExprKind.Hole { name: na, ty: ta }, blood.SurfaceExprKind.Hole { name: nb, ty: tb }) => {
+            na == nb && same_opt_ty(c, ta, tb)
+        }
+        (blood.SurfaceExprKind.Quote { body: ba }, blood.SurfaceExprKind.Quote { body: bb }) => {
+            same_expr(c, ba, bb)
+        }
+        (blood.SurfaceExprKind.Splice { expr: ea }, blood.SurfaceExprKind.Splice { expr: eb }) => {
+            same_expr(c, ea, eb)
+        }
+        (blood.SurfaceExprKind.SpliceList { expr: ea }, blood.SurfaceExprKind.SpliceList { expr: eb }) => {
+            same_expr(c, ea, eb)
+        }
+        (blood.SurfaceExprKind.QuoteRecord { head: ha, fields: fa },
+         blood.SurfaceExprKind.QuoteRecord { head: hb, fields: fb }) => {
+            same_expr(c, ha, hb) && same_expr(c, fa, fb)
+        }
+        (blood.SurfaceExprKind.SpliceField { base: ba, name: na },
+         blood.SurfaceExprKind.SpliceField { base: bb, name: nb }) => {
+            same_expr(c, ba, bb) && same_expr(c, na, nb)
+        }
+        (blood.SurfaceExprKind.ImplicitVariant { name: na },
+         blood.SurfaceExprKind.ImplicitVariant { name: nb }) => na == nb,
+        (blood.SurfaceExprKind.QuoteMatch { scrutinee: sa, arms: aa },
+         blood.SurfaceExprKind.QuoteMatch { scrutinee: sb, arms: ab }) => {
+            same_expr(c, sa, sb) && same_quote_arms(c, aa, ab)
+        }
+        (blood.SurfaceExprKind.TryResult { operand: oa },
+         blood.SurfaceExprKind.TryResult { operand: ob }) => same_expr(c, oa, ob),
+        (blood.SurfaceExprKind.LetPat { pat: pa, ty: ta, value: va, otherwise: oa, body: ba },
+         blood.SurfaceExprKind.LetPat { pat: pb, ty: tb, value: vb, otherwise: ob, body: bb }) => {
+            same_pat(c, pa, pb) && same_opt_ty(c, ta, tb) && same_expr(c, va, vb)
+                && same_opt_expr(c, oa, ob) && same_expr(c, ba, bb)
+        }
+        (blood.SurfaceExprKind.Construct { head: ha, fields: fa, update: ua },
+         blood.SurfaceExprKind.Construct { head: hb, fields: fb, update: ub }) => {
+            same_expr(c, ha, hb) && same_expr_fields(c, fa, fb) && same_opt_expr(c, ua, ub)
+        }
+        (blood.SurfaceExprKind.Propagate { operand: oa },
+         blood.SurfaceExprKind.Propagate { operand: ob }) => same_expr(c, oa, ob),
+        (blood.SurfaceExprKind.Fail { value: va }, blood.SurfaceExprKind.Fail { value: vb }) => {
+            same_expr(c, va, vb)
+        }
+        (blood.SurfaceExprKind.Default { operand: oa, fallback: fa },
+         blood.SurfaceExprKind.Default { operand: ob, fallback: fb }) => {
+            same_expr(c, oa, ob) && same_expr(c, fa, fb)
+        }
+        (blood.SurfaceExprKind.Assign { place: pa, value: va },
+         blood.SurfaceExprKind.Assign { place: pb, value: vb }) => {
+            same_expr(c, pa, pb) && same_expr(c, va, vb)
+        }
+        (blood.SurfaceExprKind.List { items: ia }, blood.SurfaceExprKind.List { items: ib }) => {
+            same_expr_ids(c, ia, ib)
+        }
+        (blood.SurfaceExprKind.Comprehension { item: ia, pat: pa, ty: ta, access: aa, source: sa, end: ea, filter: fa },
+         blood.SurfaceExprKind.Comprehension { item: ib, pat: pb, ty: tb, access: ab, source: sb, end: eb, filter: fb }) => {
+            same_expr(c, ia, ib) && same_pat(c, pa, pb) && same_opt_ty(c, ta, tb)
+                && aa == ab && same_expr(c, sa, sb) && same_opt_expr(c, ea, eb) && same_opt_expr(c, fa, fb)
+        }
+        (blood.SurfaceExprKind.Repeat { value: va, len: la },
+         blood.SurfaceExprKind.Repeat { value: vb, len: lb }) => {
+            same_expr(c, va, vb) && la == lb
+        }
+        (blood.SurfaceExprKind.Tuple { items: ia }, blood.SurfaceExprKind.Tuple { items: ib }) => {
+            same_expr_ids(c, ia, ib)
+        }
+        (blood.SurfaceExprKind.Let { name: na, ty: ta, value: va, body: ba },
+         blood.SurfaceExprKind.Let { name: nb, ty: tb, value: vb, body: bb }) => {
+            na == nb && same_opt_ty(c, ta, tb) && same_expr(c, va, vb) && same_expr(c, ba, bb)
+        }
+        (blood.SurfaceExprKind.Block { stmts: sa, tail: ta },
+         blood.SurfaceExprKind.Block { stmts: sb, tail: tb }) => {
+            same_expr_ids(c, sa, sb) && same_opt_expr(c, ta, tb)
+        }
+        (blood.SurfaceExprKind.If { cond: ca, then_branch: ta, else_branch: ea },
+         blood.SurfaceExprKind.If { cond: cb, then_branch: tb, else_branch: eb }) => {
+            same_expr(c, ca, cb) && same_expr(c, ta, tb) && same_opt_expr(c, ea, eb)
+        }
+        (blood.SurfaceExprKind.Match { scrutinee: sa, arms: aa },
+         blood.SurfaceExprKind.Match { scrutinee: sb, arms: ab }) => {
+            same_expr(c, sa, sb) && same_arms(c, aa, ab)
+        }
+        (blood.SurfaceExprKind.Try { body: ba, arms: aa, pass_on: pa },
+         blood.SurfaceExprKind.Try { body: bb, arms: ab, pass_on: pb }) => {
+            same_expr(c, ba, bb) && same_arms(c, aa, ab) && pa == pb
+        }
+        (blood.SurfaceExprKind.For { pat: pa, ty: ta, access: aa, start: sa, end: ea, body: ba, otherwise: oa },
+         blood.SurfaceExprKind.For { pat: pb, ty: tb, access: ab, start: sb, end: eb, body: bb, otherwise: ob }) => {
+            same_pat(c, pa, pb) && same_opt_ty(c, ta, tb) && aa == ab && same_expr(c, sa, sb)
+                && same_opt_expr(c, ea, eb) && same_expr(c, ba, bb) && same_opt_expr(c, oa, ob)
+        }
+        (blood.SurfaceExprKind.TailLoop { init: ia, body: ba },
+         blood.SurfaceExprKind.TailLoop { init: ib, body: bb }) => {
+            same_inits(c, ia, ib) && same_expr(c, ba, bb)
+        }
+        (blood.SurfaceExprKind.While { cond: ca, body: ba },
+         blood.SurfaceExprKind.While { cond: cb, body: bb }) => {
+            same_expr(c, ca, cb) && same_expr(c, ba, bb)
+        }
+        (blood.SurfaceExprKind.Recur { args: aa }, blood.SurfaceExprKind.Recur { args: ab }) => {
+            same_expr_ids(c, aa, ab)
+        }
+        (blood.SurfaceExprKind.Break { value: va }, blood.SurfaceExprKind.Break { value: vb }) => {
+            same_opt_expr(c, va, vb)
+        }
+        (blood.SurfaceExprKind.Assert { cond: ca }, blood.SurfaceExprKind.Assert { cond: cb }) => {
+            same_expr(c, ca, cb)
+        }
+        (blood.SurfaceExprKind.Defer { action: aa, body: ba },
+         blood.SurfaceExprKind.Defer { action: ab, body: bb }) => {
+            same_expr(c, aa, ab) && same_expr(c, ba, bb)
+        }
+        (blood.SurfaceExprKind.Scope { max_concurrency: ma, body: ba },
+         blood.SurfaceExprKind.Scope { max_concurrency: mb, body: bb }) => {
+            same_opt_u64(ma, mb) && same_expr(c, ba, bb)
+        }
+        (blood.SurfaceExprKind.All { arms: aa }, blood.SurfaceExprKind.All { arms: ab }) => {
+            same_expr_ids(c, aa, ab)
+        }
+        (blood.SurfaceExprKind.Race { arms: aa, ok_only: oa },
+         blood.SurfaceExprKind.Race { arms: ab, ok_only: ob }) => {
+            same_expr_ids(c, aa, ab) && oa == ob
+        }
+        (blood.SurfaceExprKind.Fork { body: ba }, blood.SurfaceExprKind.Fork { body: bb }) => {
+            same_expr(c, ba, bb)
+        }
+        (blood.SurfaceExprKind.WithTimeout { duration: da, body: ba },
+         blood.SurfaceExprKind.WithTimeout { duration: db, body: bb }) => {
+            same_expr(c, da, db) && same_expr(c, ba, bb)
+        }
+        (blood.SurfaceExprKind.Errdefer { action: aa, body: ba },
+         blood.SurfaceExprKind.Errdefer { action: ab, body: bb }) => {
+            same_expr(c, aa, ab) && same_expr(c, ba, bb)
+        }
+        (blood.SurfaceExprKind.Move { value: va }, blood.SurfaceExprKind.Move { value: vb }) => {
+            same_expr(c, va, vb)
+        }
+        _ => false,
+    }
+}
+
+priv fn same_string_parts(c: Compare, a: Vec<blood.SurfaceStringPart>, b: Vec<blood.SurfaceStringPart>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let same = match (a[i], b[i]) {
+            (blood.SurfaceStringPart.Text { decoded: da }, blood.SurfaceStringPart.Text { decoded: db }) => da == db,
+            (blood.SurfaceStringPart.Hole { expr: ea }, blood.SurfaceStringPart.Hole { expr: eb }) => same_expr(c, ea, eb),
+            _ => false,
+        }
+        if !same { return false }
+    }
+    true
+}
+
+priv fn same_args(c: Compare, a: Vec<blood.SurfaceArg>, b: Vec<blood.SurfaceArg>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].binder != b[i].binder || !same_expr(c, a[i].value, b[i].value) { return false }
+    }
+    true
+}
+
+priv fn same_closure_params(c: Compare, a: Vec<blood.SurfaceClosureParam>, b: Vec<blood.SurfaceClosureParam>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].binder != b[i].binder { return false }
+        if !same_opt_ty(c, a[i].ty, b[i].ty) { return false }
+    }
+    true
+}
+
+priv fn same_expr_fields(c: Compare, a: Vec<blood.SurfaceExprField>, b: Vec<blood.SurfaceExprField>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].shorthand != b[i].shorthand { return false }
+        if !same_expr(c, a[i].value, b[i].value) { return false }
+    }
+    true
+}
+
+priv fn same_inits(c: Compare, a: Vec<blood.SurfaceInit>, b: Vec<blood.SurfaceInit>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || !same_opt_ty(c, a[i].ty, b[i].ty) { return false }
+        if !same_expr(c, a[i].value, b[i].value) { return false }
+    }
+    true
+}
+
+priv fn same_arms(c: Compare, a: Vec<blood.SurfaceArm>, b: Vec<blood.SurfaceArm>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !same_arm(c, a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn same_arm(c: Compare, a: blood.SurfaceArm, b: blood.SurfaceArm) -> bool {
+    same_pat(c, a.pat, b.pat) && same_opt_expr(c, a.guard, b.guard) && same_expr(c, a.body, b.body)
+}
+
+priv fn same_quote_arms(c: Compare, a: Vec<blood.SurfaceQuoteArm>, b: Vec<blood.SurfaceQuoteArm>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let same = match (a[i], b[i]) {
+            (blood.SurfaceQuoteArm.Arm { arm: aa }, blood.SurfaceQuoteArm.Arm { arm: ab }) => same_arm(c, aa, ab),
+            (blood.SurfaceQuoteArm.Splice { expr: ea }, blood.SurfaceQuoteArm.Splice { expr: eb }) => same_expr(c, ea, eb),
+            _ => false,
+        }
+        if !same { return false }
+    }
+    true
+}
+
+priv fn same_type(c: Compare, a: blood.SurfaceTyId, b: blood.SurfaceTyId) -> bool {
+    let ia = a.index()
+    let ib = b.index()
+    if ia >= c.a.types.len() || ib >= c.b.types.len() { return false }
+    same_type_kind(c, c.a.types[ia].kind, c.b.types[ib].kind)
+}
+
+priv fn same_type_kind(c: Compare, a: blood.SurfaceTypeKind, b: blood.SurfaceTypeKind) -> bool {
+    match (a, b) {
+        (blood.SurfaceTypeKind.Unit, blood.SurfaceTypeKind.Unit) => true,
+        (blood.SurfaceTypeKind.Path { name: na, args: aa },
+         blood.SurfaceTypeKind.Path { name: nb, args: ab }) => na == nb && same_ty_ids(c, aa, ab),
+        (blood.SurfaceTypeKind.Slice { elem: ea }, blood.SurfaceTypeKind.Slice { elem: eb }) => same_type(c, ea, eb),
+        (blood.SurfaceTypeKind.Buf { elem: ea }, blood.SurfaceTypeKind.Buf { elem: eb }) => same_type(c, ea, eb),
+        (blood.SurfaceTypeKind.Array { elem: ea, len: la },
+         blood.SurfaceTypeKind.Array { elem: eb, len: lb }) => same_type(c, ea, eb) && la == lb,
+        (blood.SurfaceTypeKind.Tuple { items: ia }, blood.SurfaceTypeKind.Tuple { items: ib }) => same_ty_ids(c, ia, ib),
+        (blood.SurfaceTypeKind.Fn { params: pa, ret: ra },
+         blood.SurfaceTypeKind.Fn { params: pb, ret: rb }) => same_type_args(c, pa, pb) && same_opt_ty(c, ra, rb),
+        (blood.SurfaceTypeKind.Closure { params: pa, ret: ra, forwards_fails: fa, from_clause: ca },
+         blood.SurfaceTypeKind.Closure { params: pb, ret: rb, forwards_fails: fb, from_clause: cb }) => {
+            same_type_args(c, pa, pb) && same_opt_ty(c, ra, rb) && fa == fb && same_opt_strs(ca, cb)
+        }
+        (blood.SurfaceTypeKind.Simd { lane: la, width: wa },
+         blood.SurfaceTypeKind.Simd { lane: lb, width: wb }) => la == lb && wa == wb,
+        (blood.SurfaceTypeKind.View { elem: ea }, blood.SurfaceTypeKind.View { elem: eb }) => same_type(c, ea, eb),
+        (blood.SurfaceTypeKind.Splice { expr: ea }, blood.SurfaceTypeKind.Splice { expr: eb }) => same_expr(c, ea, eb),
+        (blood.SurfaceTypeKind.Any { ty: ta }, blood.SurfaceTypeKind.Any { ty: tb }) => same_type(c, ta, tb),
+        _ => false,
+    }
+}
+
+priv fn same_type_args(c: Compare, a: Vec<blood.SurfaceTypeArg>, b: Vec<blood.SurfaceTypeArg>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].binder != b[i].binder || !same_type(c, a[i].ty, b[i].ty) { return false }
+    }
+    true
+}
+
+priv fn same_pat(c: Compare, a: blood.SurfacePatId, b: blood.SurfacePatId) -> bool {
+    let ia = a.index()
+    let ib = b.index()
+    if ia >= c.a.pats.len() || ib >= c.b.pats.len() { return false }
+    same_pat_kind(c, c.a.pats[ia].kind, c.b.pats[ib].kind)
+}
+
+priv fn same_pat_kind(c: Compare, a: blood.SurfacePatKind, b: blood.SurfacePatKind) -> bool {
+    match (a, b) {
+        (blood.SurfacePatKind.Wildcard, blood.SurfacePatKind.Wildcard) => true,
+        (blood.SurfacePatKind.Name { path: pa }, blood.SurfacePatKind.Name { path: pb }) => pa == pb,
+        (blood.SurfacePatKind.Lit { spelling: sa }, blood.SurfacePatKind.Lit { spelling: sb }) => sa == sb,
+        (blood.SurfacePatKind.Variant { path: pa, fields: fa, rest: ra, braced: ba },
+         blood.SurfacePatKind.Variant { path: pb, fields: fb, rest: rb, braced: bb }) => {
+            pa == pb && same_pat_fields(c, fa, fb) && ra == rb && ba == bb
+        }
+        (blood.SurfacePatKind.Tuple { items: ia }, blood.SurfacePatKind.Tuple { items: ib }) => same_pat_ids(c, ia, ib),
+        (blood.SurfacePatKind.Or { alts: aa }, blood.SurfacePatKind.Or { alts: ab }) => same_pat_ids(c, aa, ab),
+        (blood.SurfacePatKind.Splice { expr: ea }, blood.SurfacePatKind.Splice { expr: eb }) => same_expr(c, ea, eb),
+        (blood.SurfacePatKind.QuoteVariant { owner: oa, variant: va, fields: fa, rest: ra },
+         blood.SurfacePatKind.QuoteVariant { owner: ob, variant: vb, fields: fb, rest: rb }) => {
+            same_expr(c, oa, ob) && same_opt_expr(c, va, vb) && same_pat_fields(c, fa, fb) && ra == rb
+        }
+        _ => false,
+    }
+}
+
+priv fn same_pat_ids(c: Compare, a: Vec<blood.SurfacePatId>, b: Vec<blood.SurfacePatId>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !same_pat(c, a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn same_pat_fields(c: Compare, a: Vec<blood.SurfacePatField>, b: Vec<blood.SurfacePatField>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].shorthand != b[i].shorthand { return false }
+        if !same_pat(c, a[i].pat, b[i].pat) { return false }
+    }
+    true
+}
