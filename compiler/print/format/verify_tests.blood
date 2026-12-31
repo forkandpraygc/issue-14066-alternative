@@ -27,3 +27,31 @@ test "verify compares surfaces structurally, ignoring spans and doc offsets" {
     assert verify_candidate(a, shifted) is Option.None
 }
 
+test "verify reports lex errors at the first diagnostic offset" {
+    match verify_candidate("\"unterminated", "\"unterminated") {
+        Option.Some(FormatRefusal.LexError { at }) => { assert at == 0u64 },
+        _ => { assert false },
+    }
+    match verify_candidate("fn f() {}\n", "\"unterminated") {
+        Option.Some(FormatRefusal.LexError { at }) => { assert at == 0u64 },
+        _ => { assert false },
+    }
+}
+
+test "verify rejects inserted trailing commas as token changes" {
+    let src = "fn f(x: u64) -> u64 {\n    x\n}\n"
+    let added = "fn f(x: u64,) -> u64 {\n    x\n}\n"
+    assert verify_candidate(src, added) is Option.Some(FormatRefusal.TokensChanged)
+}
+
+test "verify structural comparison rejects a moved doc anchor" {
+    let a = "/// docs\nfn f() {}\n"
+    let b = "/// docs\nfn f() {}\n"
+    let la = blood.lex_format(a)?
+    let lb = blood.lex_format(b)?
+    let sa = blood.parse(a)?
+    let sb = blood.parse(b)?
+    sb.docs[0].target = sb.items[0].name_span.lo
+    let pair = Compare { a: sa, b: sb, a_tokens: token_starts(la), b_tokens: token_starts(lb) }
+    assert !same_surface(pair)
+}
