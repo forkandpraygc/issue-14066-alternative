@@ -1,0 +1,83 @@
+namespace blood;
+
+priv fn fle_is_token(it: FormatLexItem) -> bool {
+    match it.kind {
+        FormatLexItemKind.Token { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn fle_token_count(lex: FormatLex) -> u64 {
+    let n: u64 = 0
+    for it in lex.items { if fle_is_token(it) { n += 1 } }
+    n
+}
+
+test "format lexer emits tokens and comments with exact text and trivia flags" {
+    let lex = lex_format("fn f() { // tail\n    /// docs\n    let x = 1\n\n    x\n}\n")?
+    assert !lex.crlf && lex.header == ""
+    assert lex.items[0].text == "fn" && !lex.items[0].newline
+    match lex.items[0].kind {
+        .Token { kind: Tok.Keyword { k: Keyword.Fn } } => (),
+        _ => assert false,
+    }
+    let tail = for it in lex.items { if it.kind is .LineComment { break it } } else { fail parse_gap(0, "no line comment") }
+    assert tail.text == "// tail" && !tail.newline && !tail.blank_before
+    let docs = for it in lex.items { if it.kind is .DocComment { break it } } else { fail parse_gap(0, "no doc comment") }
+    assert docs.text == "/// docs" && docs.newline && !docs.blank_before
+    let let_item = for it in lex.items { if it.text == "let" { break it } } else { fail parse_gap(0, "no let") }
+    assert let_item.newline && !let_item.blank_before
+    let blanked_x = for it in lex.items { if it.text == "x" && it.blank_before { break true } } else { false }
+    assert blanked_x
+}
+
+test "format lexer reports header, CRLF, blank lines, and comment-only files" {
+    let shebang = lex_format("#!/usr/bin/env blood\nfn f() {}\n")?
+    assert shebang.header == "#!/usr/bin/env blood" && !shebang.crlf
+    assert shebang.items[0].text == "fn" && shebang.items[0].newline
+    let all_crlf = lex_format("fn f() {\r\n    let x = 1\r\n}\r\n")?
+    assert all_crlf.crlf && !all_crlf.items[0].newline
+    assert !(lex_format("a\nb\r\n")?).crlf
+    let bom = lex_format("\u{feff}#!x\nfn f() {}\n")?
+    assert bom.header.len() == 6u64 && bom.items.len() > 0 && bom.items[0].newline // 3 BOM bytes + `#!x`
+    let comments_only = lex_format("// a\n\n// b\n")?
+    assert fle_token_count(comments_only) == 0 && comments_only.items.len() == 2
+    assert comments_only.items[1].blank_before
+    let empty = lex_format("")?
+    assert empty.items.len() == 0 && empty.header == "" && !empty.crlf
+}
+
+test "format lexer matches parse_lex tokens but also keeps line comments" {
+    let src = "namespace app;\n\npub fn f(x: u64) // note\n    -> u64 { x + 1 }\n"
+    let lex = lex_format(src)?
+    let parsed = parse_lex(src)?
+    let parsed_plain: Vec<LexToken> = []
+    for t in parsed {
+        if t.kind is Tok.End { continue }
+        if t.kind is Tok.Doc { continue }
+        parsed_plain.push(t.clone())
+    }
+    let sig: Vec<FormatLexItem> = []
+    for it in lex.items {
+        match it.kind {
+            .Token { .. } => sig.push(it.clone()),
+            _ => (),
+        }
+    }
+    assert sig.len() == parsed_plain.len()
+    for i in 0..sig.len() {
+        assert sig[i].text == parsed_plain[i].text
+        assert sig[i].span.lo == parsed_plain[i].span.lo && sig[i].span.hi == parsed_plain[i].span.hi
+        assert sig[i].newline == parsed_plain[i].newline
+    }
+    let saw_comment = for it in lex.items { if it.kind is .LineComment { break it.text == "// note" } } else { false }
+    assert saw_comment
+}
+
+test "format lexer refuses bad source at the same offsets as parse_lex" {
+    assert try { let _ = lex_format("\"unterminated")?; false } catch { Rejected { diags } => diags[0].code is Code.UnterminatedString && parse_offset(diags[0]) == 0u32 }
+    assert try { let _ = lex_format("café")?; false } catch { Rejected { diags } => parse_offset(diags[0]) == 3u32 }
+    assert try { let _ = lex_format("a /* note */")?; false } catch { Rejected { diags } => parse_offset(diags[0]) == 2u32 }
+    let docs = lex_format("a /// docs")?
+    assert docs.items.len() == 2 && docs.items[1].kind is .DocComment
+}

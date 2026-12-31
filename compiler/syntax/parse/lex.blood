@@ -284,6 +284,120 @@ pub fn lex_for_parse_docs_into(src: str, keep_doc_text: bool, mut docs: Vec<Surf
     lex_stream_into(src, false, true, keep_doc_text, ShebangMode.Allow, mut docs, mut out)?
 }
 
+/// One item kept by [[lex_format]]: a significant token or a line/doc comment.
+@derive(Copy, std.Eq)
+pub enum FormatLexItemKind { Token { kind: Tok }, LineComment, DocComment }
+
+/// One token or comment in source order with its exact text and the trivia that preceded it.
+pub struct FormatLexItem {
+    pub kind: FormatLexItemKind,
+    pub span: TextSpan,
+    pub text: str,
+    pub newline: bool,
+    pub blank_before: bool,
+}
+
+/// The trivia-preserving format lex: exact header bytes, items in source order, and CRLF style.
+pub struct FormatLex { pub header: str, pub items: Vec<FormatLexItem>, pub crlf: bool }
+
+/// Count line breaks and whether every one is CRLF; a CRLF pair counts as one break.
+priv fn lex_format_line_breaks(bytes: [u8]) -> (u64, bool) {
+    let n = bytes.len
+    let breaks: u64 = 0u64
+    let all_crlf: bool = true
+    let i: u64 = 0u64
+    while i < n {
+        let at = std.bytes.find_byte2(bytes, i, n, 13u8, 10u8)
+        if at >= n { break }
+        if bytes[at] == 13u8 && at + 1u64 < n && bytes[at + 1u64] == 10u8 {
+            breaks += 1u64
+            i = at + 2u64
+        } else {
+            breaks += 1u64
+            all_crlf = false
+            i = at + 1u64
+        }
+    }
+    (breaks, all_crlf)
+}
+
+/// Skip formatter trivia from `from`, emitting each `//` line comment as an item and counting
+/// line breaks (CRLF counts one) since the previous item; stops at a token or `///` doc.
+priv fn lex_format_trivia(
+    src: str, bytes: [u8], from: u64, mut items: Vec<FormatLexItem>,
+) -> (u64, u64) {
+    let n = bytes.len
+    let pos: u64 = from
+    let breaks: u64 = 0u64
+    while pos < n {
+        let b = bytes[pos]
+        if b == ' ' {
+            pos += 1u64
+        } else if b == '\n' {
+            breaks += 1u64
+            pos += 1u64
+        } else if b == '\r' {
+            if pos + 1u64 < n && bytes[pos + 1u64] == '\n' { pos += 2u64 } else { pos += 1u64 }
+            breaks += 1u64
+        } else if b >= '\t' && b <= 12u8 {
+            pos += 1u64
+        } else if lex_line_comment_at(bytes, pos, n) {
+            let hi = std.bytes.find_byte2(bytes, pos + 2u64, n, 10u8, 13u8)
+            items.push(FormatLexItem {
+                kind: FormatLexItemKind.LineComment,
+                span: TextSpan { lo: pos.to_u32(), hi: hi.to_u32() },
+                text: src[pos..hi].clone(),
+                newline: breaks > 0u64,
+                blank_before: breaks >= 2u64,
+            })
+            pos = hi
+            breaks = 0u64
+        } else {
+            break
+        }
+    }
+    (pos, breaks)
+}
+
+/// Trivia-preserving lex for formatting: every significant token (no `Tok.End`) and every
+/// comment in source order, with its exact text, preceding-newline and blank-line flags.
+pub fn lex_format(src: str) -> FormatLex fails { Rejected } {
+    if src.len > std.u32.MAX.to_u64() { fail parse_gap(0u32, "source exceeds byte span limit") }
+    let bytes: [u8] = src
+    try { std.bytes.validate_utf8(bytes)? } catch { std.Malformed { at } => fail parse_gap(at.to_u32(), "invalid UTF-8 byte sequence") }
+    let n = bytes.len
+    let start = lex_script_start(bytes)
+    let header: str = if start == 0u64 { "" } else { src[0..start].clone() }
+    let (breaks_total, all_crlf) = lex_format_line_breaks(bytes)
+    let crlf = breaks_total > 0u64 && all_crlf
+    let items: Vec<FormatLexItem> = Vec.new()
+    let num_ctx: NumberContext = .Plain
+    let prev: u64 = start
+    loop {
+        let (lo, breaks) = lex_format_trivia(src, bytes, prev, mut items)
+        if lo >= n { break }
+        let (kind, hi): (Tok, u64) = lex_one(src, bytes, lo, num_ctx)?
+        let item_kind: FormatLexItemKind = match kind {
+            Tok.Doc => FormatLexItemKind.DocComment,
+            _ => FormatLexItemKind.Token { kind },
+        }
+        items.push(FormatLexItem {
+            kind: item_kind,
+            span: TextSpan { lo: lo.to_u32(), hi: hi.to_u32() },
+            text: src[lo..hi].clone(),
+            newline: breaks > 0u64,
+            blank_before: breaks >= 2u64,
+        })
+        num_ctx = match kind {
+            .Punct { p: .Minus } => .AfterMinus,
+            .Punct { p: .Dot } => .AfterDot,
+            _ => .Plain,
+        }
+        prev = hi
+    }
+    FormatLex { header, items, crlf }
+}
+
 /// End of one digit group in a decimal mantissa or exponent; underscores separate digits.
 @inline
 @overflow(wrap)
