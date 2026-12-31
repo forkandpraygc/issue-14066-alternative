@@ -1,0 +1,50 @@
+namespace blood.print.format;
+
+priv fn call_doc() -> Doc {
+    Doc.group([
+        Doc.text("call("),
+        Doc.indent([Doc.line(.Soft), Doc.text("aaaaaaaa"), Doc.text(","), Doc.line(.Space), Doc.text("bbbbbbbb")]),
+        Doc.line(.Soft),
+        Doc.text(")"),
+    ])
+}
+
+test "doc renders a fitting group flat and breaks an overflowing group with four-space indent" {
+    assert render_doc(call_doc(), 100u64, false) == "call(aaaaaaaa, bbbbbbbb)"
+    assert render_doc(call_doc(), 12u64, false) == "call(\n    aaaaaaaa,\n    bbbbbbbb\n)"
+    assert render_doc(call_doc(), 24u64, false) == "call(aaaaaaaa, bbbbbbbb)"
+    assert render_doc(call_doc(), 23u64, false) == "call(\n    aaaaaaaa,\n    bbbbbbbb\n)"
+}
+
+test "doc hard and blank lines break enclosing groups and crlf affects emitted breaks only" {
+    let d = Doc.group([Doc.text("a"), Doc.line(.Hard), Doc.text("b"), Doc.line(.Blank), Doc.text("c")])
+    assert render_doc(d, 100u64, false) == "a\nb\n\nc"
+    assert render_doc(d, 100u64, true) == "a\r\nb\r\n\r\nc"
+    let nested = Doc.group([
+        Doc.text("call("),
+        Doc.indent([Doc.line(.Soft), Doc.group([Doc.text("inner("), Doc.indent([Doc.line(.Soft), Doc.text("arg")]), Doc.line(.Soft), Doc.text(")")])]),
+        Doc.line(.Soft),
+        Doc.text(")"),
+    ])
+    assert render_doc(nested, 100u64, false) == "call(inner(arg))"
+    assert render_doc(nested, 14u64, false) == "call(\n    inner(arg)\n)"
+    assert render_doc(nested, 12u64, false) == "call(\n    inner(\n        arg\n    )\n)"
+}
+
+test "doc empty emits nothing and a blank immediately after a break emits one empty line" {
+    assert render_doc(Doc.empty(), 100u64, false) == ""
+    let d = Doc.group([Doc.text("a"), Doc.line(.Hard), Doc.line(.Blank), Doc.text("b")])
+    assert render_doc(d, 100u64, false) == "a\n\nb"
+}
+
+test "doc counts unicode scalars, keeps embedded breaks verbatim, and never splits long text" {
+    let u = Doc.group([Doc.text("é"), Doc.text("😀"), Doc.line(.Space), Doc.text("zz")])
+    assert render_doc(u, 5u64, false) == "é😀 zz"
+    assert render_doc(u, 4u64, false) == "é😀\nzz"
+    let lit = Doc.text("r#\"line1\n        line2\"#")
+    assert render_doc(Doc.concat([Doc.text("let s = "), lit.clone()]), 100u64, false) == "let s = r#\"line1\n        line2\"#"
+    let wrapped = Doc.group([Doc.text("let s = "), lit.clone(), Doc.line(.Space), Doc.text("end")])
+    assert render_doc(wrapped, 100u64, false) == "let s = r#\"line1\n        line2\"#\nend"
+    let long = Doc.group([Doc.text("f("), Doc.indent([Doc.line(.Soft), Doc.text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]), Doc.line(.Soft), Doc.text(")")])
+    assert render_doc(long, 100u64, false).contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+}

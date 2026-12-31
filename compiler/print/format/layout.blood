@@ -1,0 +1,235 @@
+/// Renders a layout `Doc` to text against a column width.
+namespace blood.print.format;
+
+/// Precomputed flat width marking a document that cannot render flat: a `Hard`/`Blank` line or
+/// a `Text` containing an embedded line break.
+priv const NO_FLAT: u64 = std.u64.MAX
+
+@derive(Copy, std.Eq)
+priv enum NodeKind { Empty, Text, Concat, Indent, Group, Line }
+
+/// One flattened document node. `kids_at..kids_at+kids_len` indexes the shared `kids` arena;
+/// `flat` is the precomputed flat width (or [[NO_FLAT]]) so each group fit check is O(1).
+priv struct Node {
+    priv kind: NodeKind,
+    priv text: str,
+    priv kids_at: u64,
+    priv kids_len: u64,
+    priv flat: u64,
+    priv line: LineKind,
+}
+
+/// Output state: `col` counts scalar columns (including pending layout indent), `indent` is the
+/// current indent level, `at_line_start` is whether the current line has no content yet,
+/// `pending_indent` defers emitting spaces until non-empty text writes the line, and
+/// `pending_level` is the indent level captured by the break that started this line.
+priv struct Canvas {
+    priv out: str,
+    priv col: u64,
+    priv indent: u64,
+    priv at_line_start: bool,
+    priv pending_indent: bool,
+    priv pending_level: u64,
+    priv width: u64,
+    priv crlf: bool,
+}
+
+/// Render `doc` with a soft column limit of `width` Unicode scalar columns; layout line breaks
+/// use `\n`, or `\r\n` when `crlf` is true. Embedded breaks inside `Text` are preserved verbatim.
+/// Traversal recurses once per `Doc` nesting level: docs built by the parser stay within
+/// `MAX_PARSE_DEPTH = 128`, and the renderer adds no nesting of its own.
+pub fn render_doc(doc: Doc, width: u64, crlf: bool) -> str {
+    let nodes: Vec<Node> = []
+    let kids: Vec<u64> = []
+    let root = flatten_doc(doc, mut nodes, mut kids)
+    let canvas = Canvas {
+        out: "",
+        col: 0u64,
+        indent: 0u64,
+        at_line_start: true,
+        pending_indent: false,
+        pending_level: 0u64,
+        width,
+        crlf,
+    }
+    render_at(nodes, kids, root, false, mut canvas)
+    canvas.out
+}
+
+/// Flatten `doc` into `nodes` once, computing each node's flat width bottom-up; returns the root
+/// node index. Depth is the `Doc` tree depth (within the parser nesting limit).
+priv fn flatten_doc(doc: Doc, mut nodes: Vec<Node>, mut kids: Vec<u64>) -> u64 {
+    match doc {
+        Doc.Empty => {
+            let idx = nodes.len()
+            nodes.push(Node { kind: .Empty, text: "", kids_at: 0u64, kids_len: 0u64, flat: 0u64, line: .Space })
+            idx
+        }
+        Doc.Text { text } => {
+            let flat = if text.contains("\n") || text.contains("\r") { NO_FLAT } else { std.text.char_count(text) }
+            let idx = nodes.len()
+            nodes.push(Node { kind: .Text, text: text.clone(), kids_at: 0u64, kids_len: 0u64, flat, line: .Space })
+            idx
+        }
+        Doc.Concat { parts } => flatten_parts(.Concat, parts, mut nodes, mut kids)
+        Doc.Indent { parts } => flatten_parts(.Indent, parts, mut nodes, mut kids)
+        Doc.Group { parts } => flatten_parts(.Group, parts, mut nodes, mut kids)
+        Doc.Line { kind } => {
+            let flat = match kind {
+                .Space => 1u64
+                .Soft => 0u64
+                .Hard | .Blank => NO_FLAT
+            }
+            let idx = nodes.len()
+            nodes.push(Node { kind: .Line, text: "", kids_at: 0u64, kids_len: 0u64, flat, line: kind })
+            idx
+        }
+    }
+}
+
+priv fn flatten_parts(
+    kind: NodeKind,
+    parts: Vec<Doc>,
+    mut nodes: Vec<Node>,
+    mut kids: Vec<u64>,
+) -> u64 {
+    let first = kids.len()
+    let count = parts.len()
+    for _ in 0..count { kids.push(0u64) }
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    for part in parts {
+        let child = flatten_doc(part, mut nodes, mut kids)
+        kids[first + i] = child
+        total = width_add(total, nodes[child].flat)
+        i = i + 1u64
+    }
+    let idx = nodes.len()
+    nodes.push(Node { kind, text: "", kids_at: first, kids_len: count, flat: total, line: .Space })
+    idx
+}
+
+/// Saturating flat-width addition: any non-flat part makes the whole concat non-flat.
+priv fn width_add(a: u64, b: u64) -> u64 {
+    if a == NO_FLAT || b == NO_FLAT || a > std.u64.MAX - b { NO_FLAT } else { a + b }
+}
+
+priv fn render_kids(
+    nodes: Vec<Node>,
+    kids: Vec<u64>,
+    idx: u64,
+    flat: bool,
+    mut c: Canvas,
+) {
+    let first = nodes[idx].kids_at
+    let count = nodes[idx].kids_len
+    let k: u64 = 0u64
+    while k < count {
+        render_at(nodes, kids, kids[first + k], flat, mut c)
+        k = k + 1u64
+    }
+}
+
+/// Render node `idx`: `flat` lays `Space` as one space and `Soft` as nothing; broken mode breaks
+/// every `Line` at the current indent and lets each `Group` decide by its precomputed flat width.
+priv fn render_at(
+    nodes: Vec<Node>,
+    kids: Vec<u64>,
+    idx: u64,
+    flat: bool,
+    mut c: Canvas,
+) {
+    let kind = nodes[idx].kind
+    if flat {
+        match kind {
+            .Empty => ()
+            .Text => emit_text(mut c, nodes[idx].text)
+            .Line => match nodes[idx].line {
+                .Space => emit_text(mut c, " ")
+                .Soft => ()
+                .Hard => break_line(mut c)
+                .Blank => break_blank(mut c)
+            }
+            _ => render_kids(nodes, kids, idx, true, mut c)
+        }
+    } else {
+        match kind {
+            .Empty => ()
+            .Text => emit_text(mut c, nodes[idx].text)
+            .Line => match nodes[idx].line {
+                .Space | .Soft | .Hard => break_line(mut c)
+                .Blank => break_blank(mut c)
+            }
+            .Concat => render_kids(nodes, kids, idx, false, mut c)
+            .Indent => {
+                c.indent += 1u64
+                render_kids(nodes, kids, idx, false, mut c)
+                c.indent -= 1u64
+            }
+            .Group => {
+                let flat_width = nodes[idx].flat
+                if flat_width != NO_FLAT && c.col <= c.width && flat_width <= c.width - c.col {
+                    render_kids(nodes, kids, idx, true, mut c)
+                } else {
+                    render_kids(nodes, kids, idx, false, mut c)
+                }
+            }
+        }
+    }
+}
+
+/// Emit one layout break at the current indent; indentation spaces are deferred until content.
+priv fn break_line(mut c: Canvas) {
+    if c.crlf { c.out.push("\r\n") } else { c.out.push("\n") }
+    c.col = c.indent * blood.print.INDENT_WIDTH
+    c.at_line_start = true
+    c.pending_indent = true
+    c.pending_level = c.indent
+}
+
+/// A `Blank` emits one empty line: two breaks after content, one break at a line start.
+priv fn break_blank(mut c: Canvas) {
+    if c.at_line_start {
+        break_line(mut c)
+    } else {
+        break_line(mut c)
+        break_line(mut c)
+    }
+}
+
+/// Emit `text` verbatim. Embedded line breaks are never split or reindented; the column after
+/// them is the scalar count after the last break.
+priv fn emit_text(mut c: Canvas, text: str) {
+    if text.len == 0u64 { return }
+    let first = text.byte(0u64)
+    let starts_break = first == 10u8 || first == 13u8
+    if c.pending_indent && !starts_break {
+        for _ in 0..c.pending_level { c.out.push(blood.print.INDENT_TEXT) }
+    }
+    c.pending_indent = false
+    c.out.push(text)
+    if last_break_byte(text) is .Some(at) {
+        let after = at + 1u64
+        if after >= text.len {
+            c.col = 0u64
+            c.at_line_start = true
+        } else {
+            c.col = std.text.char_count(text[after..text.len])
+            c.at_line_start = false
+        }
+    } else {
+        c.col += std.text.char_count(text)
+        c.at_line_start = false
+    }
+}
+
+/// Byte offset of the last `\n` or `\r` in `text`, if any.
+priv fn last_break_byte(text: str) -> Option<u64> {
+    loop (i: u64 = text.len) {
+        if i == 0u64 { break Option<u64>.None }
+        let at = i - 1u64
+        let b = text.byte(at)
+        if b == 10u8 || b == 13u8 { break Option<u64>.Some(at) }
+        continue(at)
+    }
+}

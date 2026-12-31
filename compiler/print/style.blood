@@ -1,0 +1,9 @@
+/// Canonical source style shared by the Def printer and the source formatter.
+namespace blood.print;
+
+/// Columns per canonical indent level.
+pub const INDENT_WIDTH: u64 = 4u64
+/// The spelling of one canonical indent level.
+pub const INDENT_TEXT: str = "    "
+/// Soft maximum line width in Unicode scalar columns.
+pub const LINE_WIDTH: u64 = 100u64

@@ -1,0 +1,39 @@
+/// Layout document IR for the source formatter: leaves hold original source text, never
+/// regenerated spellings.
+namespace blood.print.format;
+
+/// How a `Line` behaves flat (inside a fitting group) and broken.
+@derive(Copy, std.Eq)
+pub enum LineKind {
+    /// Flat: one space.
+    Space,
+    /// Flat: nothing.
+    Soft,
+    /// Always a break; forces every enclosing group to break.
+    Hard,
+    /// Always a break and one empty line; forces every enclosing group to break.
+    Blank,
+}
+
+/// A layout document. `Indent` adds one canonical indent level to lines broken inside it;
+/// `Group` lays its parts flat when the flat form fits the remaining width.
+pub enum Doc {
+    Empty,
+    Text { text: str },
+    Concat { parts: Vec<Doc> },
+    Indent { parts: Vec<Doc> },
+    Group { parts: Vec<Doc> },
+    Line { kind: LineKind },
+}
+
+pub fn Doc.empty() -> Doc { Doc.Empty }
+
+pub fn Doc.text(text: str) -> Doc { Doc.Text { text: text.clone() } }
+
+pub fn Doc.concat(parts: Vec<Doc>) -> Doc { Doc.Concat { parts: parts.clone() } }
+
+pub fn Doc.indent(parts: Vec<Doc>) -> Doc { Doc.Indent { parts: parts.clone() } }
+
+pub fn Doc.group(parts: Vec<Doc>) -> Doc { Doc.Group { parts: parts.clone() } }
+
+pub fn Doc.line(kind: LineKind) -> Doc { Doc.Line { kind } }

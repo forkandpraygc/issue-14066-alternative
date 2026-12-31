@@ -223,7 +223,7 @@ priv fn context_text(token: blood.ContextWord) -> str { blood.Tokens.spelling(to
 /// A line break, then the current indent.
 priv fn newline(mut o: Out) {
     o.text.push("\n")
-    for i: u32 in 0..o.indent { o.text.push("    ") }
+    for i: u32 in 0..o.indent { o.text.push(INDENT_TEXT) }
 }
 
 priv fn here(o: Out) -> u32 { o.text.len.to_u32() }
