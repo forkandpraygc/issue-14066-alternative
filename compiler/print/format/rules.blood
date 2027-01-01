@@ -1,8 +1,14 @@
 /// Canonical token spacing and LayoutPlan-to-Doc construction for the source formatter.
 namespace blood.print.format;
 
+@derive(Copy, std.Eq)
+priv enum FrameKind { Root, Block, Group, SigParams, SigClauses, Sig, Assign }
+
 priv struct Frame {
     priv parts: Vec<Doc>,
+    priv kind: FrameKind,
+    priv close_lex: u64,
+    priv saw_comment: bool,
 }
 
 priv struct DocBuild {
@@ -170,6 +176,16 @@ priv fn push_part(mut b: DocBuild, d: Doc) {
     b.frames[last].parts.push(d.clone())
 }
 
+priv fn mark_top_comment(mut b: DocBuild) {
+    if b.frames.len() == 0u64 { return }
+    let last = b.frames.len() - 1u64
+    b.frames[last].saw_comment = true
+}
+
+priv fn push_frame(mut b: DocBuild, kind: FrameKind, close_lex: u64) {
+    b.frames.push(Frame { parts: [], kind, close_lex, saw_comment: false })
+}
+
 priv fn pop_block_frame(mut b: DocBuild) {
     if b.frames.len() <= 1u64 { return }
     let frame = b.frames.pop() ?? return
@@ -178,11 +194,194 @@ priv fn pop_block_frame(mut b: DocBuild) {
     b.frames[last].parts.push(indented)
 }
 
+/// Finish the current delimiter group content frame and push its `Group` document to the parent.
+priv fn close_group_frame(mut b: DocBuild, close_lex: u64, close_text: str, brace: bool) {
+    if b.frames.len() <= 1u64 { return }
+    let frame = b.frames.pop() ?? return
+    let pad = if brace { LineKind.Space } else { LineKind.Soft }
+    let doc: Doc = if frame.parts.len() == 0u64 {
+        Doc.text(close_text)
+    } else {
+        let inner: Vec<Doc> = []
+        inner.push(Doc.line(pad))
+        for p in frame.parts { inner.push(p.clone()) }
+        let close_kind = if frame.saw_comment { LineKind.Hard } else { pad }
+        Doc.group([
+            Doc.indent(inner),
+            Doc.line(close_kind),
+            Doc.text(close_text),
+        ])
+    }
+    let last = b.frames.len() - 1u64
+    b.frames[last].parts.push(doc)
+    b.line_open = true
+    b.after_comment = false
+    b.prev_tok = Option.Some(close_lex)
+}
+
+/// Finish a signature parameter-list content frame without its own `Group`: its lines are direct
+/// children of the enclosing signature group so a broken signature always breaks its parameters.
+priv fn close_params_frame(mut b: DocBuild, close_lex: u64, close_text: str) {
+    if b.frames.len() <= 1u64 { return }
+    let frame = b.frames.pop() ?? return
+    let inner: Vec<Doc> = []
+    inner.push(Doc.line(.Soft))
+    for p in frame.parts { inner.push(p.clone()) }
+    let close_kind = if frame.saw_comment { LineKind.Hard } else { LineKind.Soft }
+    let doc = Doc.concat([
+        Doc.indent(inner),
+        Doc.line(close_kind),
+        Doc.text(close_text),
+    ])
+    let last = b.frames.len() - 1u64
+    b.frames[last].parts.push(doc)
+    b.line_open = true
+    b.after_comment = false
+    b.prev_tok = Option.Some(close_lex)
+}
+
+priv fn close_clauses_frame(mut b: DocBuild) {
+    if b.frames.len() <= 1u64 { return }
+    let last = b.frames.len() - 1u64
+    if b.frames[last].kind != FrameKind.SigClauses { return }
+    let frame = b.frames.pop() ?? return
+    let doc = Doc.indent(frame.parts)
+    let parent = b.frames.len() - 1u64
+    b.frames[parent].parts.push(doc)
+}
+
+priv fn close_sig_frame(mut b: DocBuild) {
+    if b.frames.len() <= 1u64 { return }
+    let last = b.frames.len() - 1u64
+    if b.frames[last].kind != FrameKind.Sig { return }
+    let frame = b.frames.pop() ?? return
+    let doc = Doc.group(frame.parts)
+    let parent = b.frames.len() - 1u64
+    b.frames[parent].parts.push(doc)
+}
+
+priv fn close_assign_frame(mut b: DocBuild) {
+    if b.frames.len() <= 1u64 { return }
+    let last = b.frames.len() - 1u64
+    if b.frames[last].kind != FrameKind.Assign { return }
+    let frame = b.frames.pop() ?? return
+    let inner: Vec<Doc> = []
+    inner.push(Doc.line(.Space))
+    for p in frame.parts { inner.push(p.clone()) }
+    let doc = Doc.group([Doc.indent(inner)])
+    let parent = b.frames.len() - 1u64
+    b.frames[parent].parts.push(doc)
+}
+
+/// Emit a significant token with canonical inline spacing before it.
+priv fn emit_token(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
+    let item = plan.items[lex]
+    if b.line_open {
+        match b.prev_tok {
+            Option.Some(prev) => {
+                if needs_space(plan, prev, lex) { push_part(mut b, Doc.text(" ")) }
+            }
+            Option.None => (),
+        }
+    }
+    push_part(mut b, Doc.text(item.text))
+    b.line_open = !text_ends_break(item.text)
+    b.prev_tok = Option.Some(lex)
+}
+
+priv fn after_token(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
+    if plan.assign_end[lex] != 0u8 { close_assign_frame(mut b) }
+    if plan.sig_end[lex] != 0u8 && plan.sig_body_open[lex] == 0u8 {
+        close_clauses_frame(mut b)
+        close_sig_frame(mut b)
+    }
+}
+
+/// Handle a signature body `{`: place it inside the signature group's fit decision, close the
+/// signature, then open the mandatory multiline body frame when the body is non-empty.
+priv fn process_body_brace(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
+    let item = plan.items[lex]
+    close_clauses_frame(mut b)
+    let brace_doc = Doc.group([Doc.line(.Space), Doc.text(item.text)])
+    let last = b.frames.len() - 1u64
+    b.frames[last].parts.push(brace_doc)
+    b.line_open = true
+    b.prev_tok = Option.Some(lex)
+    close_sig_frame(mut b)
+    if plan.block_open[lex] != 0u8 {
+        push_frame(mut b, FrameKind.Block, 0u64)
+        b.pending_open = true
+        b.open_line = true
+    }
+}
+
+priv fn comma_next_lex(plan: LayoutPlan, lex: u64) -> Option<u64> {
+    let next = lex + 1u64
+    if next < plan.items.len() { Option.Some(next) } else { Option.None }
+}
+
+priv fn process_comma(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
+    let item = plan.items[lex]
+    if b.line_open {
+        match b.prev_tok {
+            Option.Some(prev) => {
+                if needs_space(plan, prev, lex) { push_part(mut b, Doc.text(" ")) }
+            }
+            Option.None => (),
+        }
+    }
+    push_part(mut b, Doc.text(item.text))
+    b.line_open = true
+    b.prev_tok = Option.Some(lex)
+    let last = b.frames.len() - 1u64
+    let kind = b.frames[last].kind
+    if kind != FrameKind.Group && kind != FrameKind.SigParams { return }
+    let close_lex = b.frames[last].close_lex
+    match comma_next_lex(plan, lex) {
+        Option.Some(next) => {
+            if next == close_lex { return }
+            let next_item = plan.items[next]
+            if is_comment_item(next_item) && is_line_comment(next_item) && !next_item.newline {
+                return
+            }
+        }
+        Option.None => return,
+    }
+    push_part(mut b, Doc.line(.Space))
+    b.line_open = false
+    b.prev_tok = Option.None
+}
+
 priv fn process_lex(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
     let item = plan.items[lex]
     let is_comment = is_comment_item(item)
-    let is_close = plan.block_close[lex] != 0u8
-    if is_close { pop_block_frame(mut b) }
+    let is_block_close = plan.block_close[lex] != 0u8
+    let is_group_close = plan.group_close[lex] != 0u8
+    let is_params_close = plan.sig_params_close[lex] != 0u8
+    let is_body_brace = plan.sig_body_open[lex] != 0u8
+
+    if is_block_close { pop_block_frame(mut b) }
+
+    if is_body_brace {
+        process_body_brace(mut b, plan, lex)
+        return
+    }
+
+    if is_group_close {
+        let brace = match lex_punct(plan.items, lex) {
+            Option.Some(p) => p is blood.Punct.RBrace,
+            Option.None => false,
+        }
+        close_group_frame(mut b, lex, item.text, brace)
+        after_token(mut b, plan, lex)
+        return
+    }
+    if is_params_close {
+        close_params_frame(mut b, lex, item.text)
+        after_token(mut b, plan, lex)
+        return
+    }
+
     let trailing = is_line_comment(item) && !item.newline && b.line_open && !b.after_comment
     let need_break = false
     let suppress_blank = false
@@ -190,7 +389,7 @@ priv fn process_lex(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
         need_break = true
         b.after_comment = false
     }
-    if is_close {
+    if is_block_close {
         need_break = true
         suppress_blank = true
     }
@@ -228,25 +427,67 @@ priv fn process_lex(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
             b.line_open = !text_ends_break(item.text)
         }
         b.after_comment = true
-        b.prev_tok = Option<u64>.None
+        b.prev_tok = Option.None
+        mark_top_comment(mut b)
         return
     }
-    if b.line_open {
-        match b.prev_tok {
-            Option.Some(prev) => {
-                if needs_space(plan, prev, lex) { push_part(mut b, Doc.text(" ")) }
-            }
-            Option.None => (),
-        }
+
+    let is_sig_start = plan.sig_start[lex] != 0u8
+    let is_group_open = plan.group_open[lex] != 0u8
+    let is_params_open = plan.sig_params_open[lex] != 0u8
+    let is_clause = plan.sig_clause[lex] != 0u8
+    let is_assign_eq = plan.assign_eq[lex] != 0u8
+
+    if is_sig_start {
+        push_frame(mut b, FrameKind.Sig, 0u64)
     }
-    push_part(mut b, Doc.text(item.text))
-    b.line_open = !text_ends_break(item.text)
-    b.prev_tok = Option.Some(lex)
+    if is_clause {
+        let last = b.frames.len() - 1u64
+        if b.frames[last].kind == FrameKind.SigClauses {
+            b.frames[last].parts.push(Doc.line(.Space))
+        } else {
+            push_frame(mut b, FrameKind.SigClauses, 0u64)
+            let top = b.frames.len() - 1u64
+            b.frames[top].parts.push(Doc.line(.Space))
+        }
+        b.line_open = false
+        b.prev_tok = Option.None
+    }
+
+    if match lex_punct(plan.items, lex) {
+        Option.Some(p) => p is blood.Punct.Comma,
+        Option.None => false,
+    } && (b.frames[b.frames.len() - 1u64].kind == FrameKind.Group
+        || b.frames[b.frames.len() - 1u64].kind == FrameKind.SigParams) {
+        process_comma(mut b, plan, lex)
+    } else {
+        emit_token(mut b, plan, lex)
+    }
+
+    if is_params_open {
+        let close_lex = match plan.pair[lex] {
+            v if v == NO_INDEX => 0u64,
+            v => v.to_u64(),
+        }
+        push_frame(mut b, FrameKind.SigParams, close_lex)
+        b.line_open = false
+    } else if is_group_open {
+        let close_lex = match plan.pair[lex] {
+            v if v == NO_INDEX => 0u64,
+            v => v.to_u64(),
+        }
+        push_frame(mut b, FrameKind.Group, close_lex)
+        b.line_open = false
+    } else if is_assign_eq {
+        push_frame(mut b, FrameKind.Assign, 0u64)
+        b.line_open = false
+    }
     if plan.block_open[lex] != 0u8 {
-        b.frames.push(Frame { parts: [] })
+        push_frame(mut b, FrameKind.Block, 0u64)
         b.pending_open = true
         b.open_line = true
     }
+    after_token(mut b, plan, lex)
 }
 
 /// Whether the verbatim header carries a `#!` shebang after an optional UTF-8 BOM.
@@ -264,7 +505,7 @@ priv fn layout_doc(header: str, plan: LayoutPlan) -> Doc {
         return Doc.concat([Doc.text(header), Doc.line(.Hard)])
     }
     let frames: Vec<Frame> = []
-    frames.push(Frame { parts: [] })
+    frames.push(Frame { parts: [], kind: FrameKind.Root, close_lex: 0u64, saw_comment: false })
     let b = DocBuild {
         frames,
         line_open: false,
@@ -282,6 +523,6 @@ priv fn layout_doc(header: str, plan: LayoutPlan) -> Doc {
     }
     for lex in 0..n { process_lex(mut b, plan, lex) }
     if b.line_open { push_part(mut b, Doc.line(.Hard)) }
-    let root = b.frames.pop() ?? Frame { parts: [] }
+    let root = b.frames.pop() ?? Frame { parts: [], kind: FrameKind.Root, close_lex: 0u64, saw_comment: false }
     Doc.concat(root.parts)
 }

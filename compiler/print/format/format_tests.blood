@@ -83,12 +83,12 @@ test "format source refuses invalid input and reports unchanged canonical input"
     let long_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     assert fmt("fn f() {\n    ${long_id}\n}\n") == "fn f() {\n    ${long_id}\n}\n"
     let long_str = "\"${long_id}${long_id}\""
-    assert fmt("fn f() {\n    let s = ${long_str}\n}\n") == "fn f() {\n    let s = ${long_str}\n}\n"
+    assert fmt("fn f() {\n    let s = ${long_str}\n}\n") == "fn f() {\n    let s =\n        ${long_str}\n}\n"
     let wide = "fn f() { let s = ${long_str} }\n"
     match format_source(wide) {
         .Refused { reason } => { let _ = reason; assert false },
         .Unchanged => assert false,
-        .Formatted { text } => assert text.contains("fn f() {\n    let s = "),
+        .Formatted { text } => assert text.contains("fn f() {\n    let s =\n        "),
     }
 }
 
@@ -118,6 +118,11 @@ test "format source keeps keyword-kind names and members tight" {
     let src = "fn f(x:u64)->u64{x.default()\nx.all()\nx.copy()\nf.view()\nbuf.len()\nbuf[0]\nview[0]\nfrom.display_safe()\nfor i in buf..n{1}\nassert .Some(1)\nx}"
     let want = "fn f(x: u64) -> u64 {\n    x.default()\n    x.all()\n    x.copy()\n    f.view()\n    buf.len()\n    buf[0]\n    view[0]\n    from.display_safe()\n    for i in buf..n {\n        1\n    }\n    assert .Some(1)\n    x\n}\n"
     assert fmt(src) == want
+}
+
+test "format source keeps contextual keyword path heads tight before dots" {
+    assert fmt("namespace from.x;\npub struct S { f: from.Bar }\n") == "namespace from.x;\npub struct S { f: from.Bar }\n"
+    assert fmt("namespace a.b;\npub struct S { f: a.Bar }\n") == "namespace a.b;\npub struct S { f: a.Bar }\n"
 }
 
 test "format source preserves comma-less newline list items and flattens other delimiters" {

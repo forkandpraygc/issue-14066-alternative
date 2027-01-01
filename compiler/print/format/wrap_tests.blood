@@ -1,0 +1,131 @@
+namespace blood.print.format;
+
+priv fn wrap_fmt(src: str) -> str {
+    match format_source(src) {
+        .Unchanged => src.clone(),
+        .Formatted { text } => text,
+        .Refused { reason } => { let _ = reason; assert false; "" }
+    }
+}
+
+priv fn repeat_text(chunk: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(chunk) }
+    out
+}
+
+priv fn pad_name(prefix: str, n: u64) -> str {
+    let out = prefix.clone()
+    for _ in 0..n { out.push("e") }
+    out
+}
+
+test "wrap breaks a long call argument list one per line" {
+    let src = "fn f() {\n    outer_function(first_argument_name, second_argument_name, third_argument_name, fourth_argument_name)\n}\n"
+    let want = "fn f() {\n    outer_function(\n        first_argument_name,\n        second_argument_name,\n        third_argument_name,\n        fourth_argument_name\n    )\n}\n"
+    assert wrap_fmt(src) == want
+    let src_comma = "fn f() {\n    outer_function(first_argument_name, second_argument_name, third_argument_name, fourth_argument_name,)\n}\n"
+    let want_comma = "fn f() {\n    outer_function(\n        first_argument_name,\n        second_argument_name,\n        third_argument_name,\n        fourth_argument_name,\n    )\n}\n"
+    assert wrap_fmt(src_comma) == want_comma
+    assert wrap_fmt("fn f() {\n    outer_function(a, b)\n}\n") == "fn f() {\n    outer_function(a, b)\n}\n"
+    let nested_fit = "fn f() {\n    outer_function(first_argument_name, second_argument_name, inner(alpha, beta), fourth_argument_name)\n}\n"
+    let nested_fit_want = "fn f() {\n    outer_function(\n        first_argument_name,\n        second_argument_name,\n        inner(alpha, beta),\n        fourth_argument_name\n    )\n}\n"
+    assert wrap_fmt(nested_fit) == nested_fit_want
+    let nested_break = "fn f() {\n    outer_function(first_argument_name, second_argument_name, inner(very_long_first_inner_argument_name, very_long_second_inner_argument_name, very_long_third_inner_argument_name), fourth_argument_name)\n}\n"
+    let nested_break_want = "fn f() {\n    outer_function(\n        first_argument_name,\n        second_argument_name,\n        inner(\n            very_long_first_inner_argument_name,\n            very_long_second_inner_argument_name,\n            very_long_third_inner_argument_name\n        ),\n        fourth_argument_name\n    )\n}\n"
+    assert wrap_fmt(nested_break) == nested_break_want
+}
+
+test "wrap formats options-record and record-update calls without cramping" {
+    let src = "fn f() {\n    v.row(gap: 8.0, padding: 12.0, ..Base { width: very_long_width_expression, height: very_long_height_expression, margin: very_long_margin_expression })\n}\n"
+    let want = "fn f() {\n    v.row(\n        gap: 8.0,\n        padding: 12.0,\n        ..Base {\n            width: very_long_width_expression,\n            height: very_long_height_expression,\n            margin: very_long_margin_expression\n        }\n    )\n}\n"
+    assert wrap_fmt(src) == want
+    let short_src = "fn f() {\n    v.row(gap: 8, padding: 12, ..base) { x => x }\n}\n"
+    let short_want = "fn f() {\n    v.row(gap: 8, padding: 12, ..base) {\n        x => x\n    }\n}\n"
+    assert wrap_fmt(short_src) == short_want
+}
+
+test "wrap breaks long function signatures, needs, and fails clauses" {
+    let src = "pub fn build_report(subject_name: str, cache_directory: str, output_capacity: u64) -> Report needs { std.sys.Fs, std.sys.Env } fails { ReportError, std.sys.IoError } {\n    1\n}\n"
+    let want = "pub fn build_report(\n    subject_name: str,\n    cache_directory: str,\n    output_capacity: u64\n) -> Report\n    needs { std.sys.Fs, std.sys.Env }\n    fails { ReportError, std.sys.IoError } {\n    1\n}\n"
+    assert wrap_fmt(src) == want
+
+    let err = pad_name("E", 84u64)
+    let own_src = "fn f(first_parameter: u64, second_parameter: u64) -> u64 fails { ${err} } {\n    1\n}\n"
+    let own_want = "fn f(\n    first_parameter: u64,\n    second_parameter: u64\n) -> u64\n    fails { ${err} }\n{\n    1\n}\n"
+    assert wrap_fmt(own_src) == own_want
+    assert wrap_fmt(own_want) == own_want
+
+    let first_err = pad_name("F", 44u64)
+    let second_err = pad_name("S", 44u64)
+    let row_src = "fn f(first_parameter: u64, second_parameter: u64) -> u64 fails { ${first_err}, ${second_err} } {\n    1\n}\n"
+    let row_want = "fn f(\n    first_parameter: u64,\n    second_parameter: u64\n) -> u64\n    fails {\n        ${first_err},\n        ${second_err}\n    } {\n    1\n}\n"
+    assert wrap_fmt(row_src) == row_want
+    assert wrap_fmt(row_want) == row_want
+}
+
+test "wrap breaks assignments after equals and keeps short ones flat" {
+    let src = "fn f() {\n    let manifest = first_long_field_name || second_long_field_name || third_long_field_name || fourth_name\n}\n"
+    let want = "fn f() {\n    let manifest =\n        first_long_field_name || second_long_field_name || third_long_field_name || fourth_name\n}\n"
+    assert wrap_fmt(src) == want
+    assert wrap_fmt("fn f() {\n    let x = 1\n}\n") == "fn f() {\n    let x = 1\n}\n"
+    let nested_src = "fn f() {\n    let result = outer_function(first_argument_name, second_argument_name, third_argument_name, fourth_argument_name)\n}\n"
+    let nested_want = "fn f() {\n    let result =\n        outer_function(\n            first_argument_name,\n            second_argument_name,\n            third_argument_name,\n            fourth_argument_name\n        )\n}\n"
+    assert wrap_fmt(nested_src) == nested_want
+}
+
+test "wrap preserves comments and unbreakable tokens in lists" {
+    let tail_src = "fn f() {\n    g(a, b // tail\n    )\n}\n"
+    let tail_want = "fn f() {\n    g(\n        a,\n        b // tail\n    )\n}\n"
+    assert wrap_fmt(tail_src) == tail_want
+    let own_src = "fn f() {\n    g(a,\n        // c\n        b)\n}\n"
+    let own_want = "fn f() {\n    g(\n        a,\n        // c\n        b\n    )\n}\n"
+    assert wrap_fmt(own_src) == own_want
+
+    let long_id = repeat_text("a", 128u64)
+    let long_src = "fn f() {\n    g(${long_id})\n}\n"
+    let long_want = "fn f() {\n    g(\n        ${long_id}\n    )\n}\n"
+    assert wrap_fmt(long_src) == long_want
+
+    let long_lit = "\"${repeat_text("b", 150u64)}\""
+    let lit_src = "fn f() {\n    g(${long_lit})\n}\n"
+    let lit_want = "fn f() {\n    g(\n        ${long_lit}\n    )\n}\n"
+    assert wrap_fmt(lit_src) == lit_want
+
+    let unicode_fit = repeat_text("é😀", 45u64)
+    let fit_src = "fn f() {\n    g(\"${unicode_fit}\")\n}\n"
+    assert wrap_fmt(fit_src) == fit_src
+    let unicode_many = repeat_text("é😀", 47u64)
+    let many_src = "fn f() {\n    g(\"${unicode_many}\")\n}\n"
+    let many_want = "fn f() {\n    g(\n        \"${unicode_many}\"\n    )\n}\n"
+    assert wrap_fmt(many_src) == many_want
+}
+
+test "wrap is idempotent" {
+    let err = pad_name("E", 84u64)
+    let first_err = pad_name("F", 44u64)
+    let second_err = pad_name("S", 44u64)
+    let long_id = repeat_text("a", 128u64)
+    let unicode_many = repeat_text("é😀", 47u64)
+    for src: str in [
+        "fn f() {\n    outer_function(first_argument_name, second_argument_name, third_argument_name, fourth_argument_name)\n}\n",
+        "fn f() {\n    outer_function(first_argument_name, second_argument_name, third_argument_name, fourth_argument_name,)\n}\n",
+        "fn f() {\n    outer_function(first_argument_name, second_argument_name, inner(alpha, beta), fourth_argument_name)\n}\n",
+        "fn f() {\n    outer_function(first_argument_name, second_argument_name, inner(very_long_first_inner_argument_name, very_long_second_inner_argument_name, very_long_third_inner_argument_name), fourth_argument_name)\n}\n",
+        "fn f() {\n    v.row(gap: 8.0, padding: 12.0, ..Base { width: very_long_width_expression, height: very_long_height_expression, margin: very_long_margin_expression })\n}\n",
+        "fn f() {\n    v.row(gap: 8, padding: 12, ..base) { x => x }\n}\n",
+        "pub fn build_report(subject_name: str, cache_directory: str, output_capacity: u64) -> Report needs { std.sys.Fs, std.sys.Env } fails { ReportError, std.sys.IoError } {\n    1\n}\n",
+        "fn f(first_parameter: u64, second_parameter: u64) -> u64 fails { ${err} } {\n    1\n}\n",
+        "fn f(first_parameter: u64, second_parameter: u64) -> u64 fails { ${first_err}, ${second_err} } {\n    1\n}\n",
+        "fn f() {\n    let manifest = first_long_field_name || second_long_field_name || third_long_field_name || fourth_name\n}\n",
+        "fn f() {\n    let result = outer_function(first_argument_name, second_argument_name, third_argument_name, fourth_argument_name)\n}\n",
+        "fn f() {\n    g(a, b // tail\n    )\n}\n",
+        "fn f() {\n    g(a,\n        // c\n        b)\n}\n",
+        "fn f() {\n    g(${long_id})\n}\n",
+        "fn f() {\n    g(\"${repeat_text("b", 150u64)}\")\n}\n",
+        "fn f() {\n    g(\"${unicode_many}\")\n}\n",
+    ] {
+        let once = wrap_fmt(src)
+        assert wrap_fmt(once) == once
+    }
+}
