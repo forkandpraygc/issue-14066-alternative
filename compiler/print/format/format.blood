@@ -1,0 +1,82 @@
+/// Entry point for the canonical Blood source formatter.
+namespace blood.print.format;
+
+/// The formatter's result: already canonical, a new canonical text, or a refusal.
+@derive(std.Eq)
+pub enum FormatOutcome {
+    Unchanged,
+    Formatted { text: str },
+    Refused { reason: FormatRefusal },
+}
+
+/// One layout pass over `src`.
+priv enum LayoutPass {
+    Built { text: str },
+    LexFailed { at: u64 },
+    ParseFailed { at: u64 },
+}
+
+priv enum Built {
+    Text { text: str },
+    Refused { reason: FormatRefusal },
+}
+
+priv fn layout_pass(src: str, preserve_newlines: bool) -> LayoutPass {
+    let lex = try { blood.lex_format(src)? } catch {
+        blood.Rejected { diags } => return LayoutPass.LexFailed { at: first_diag_at(diags) }
+    }
+    let surface = try { blood.parse(src)? } catch {
+        blood.Rejected { diags } => return LayoutPass.ParseFailed { at: first_diag_at(diags) }
+    }
+    let blood.FormatLex { header, items, crlf } = lex
+    let plan = build_plan(move items, surface)
+    plan.preserve_newlines = preserve_newlines
+    let doc = layout_doc(header, plan)
+    LayoutPass.Built { text: render_doc(doc, blood.print.LINE_WIDTH, crlf) }
+}
+
+/// Lay out and verify `src`; a parse-changing flat layout retries with source newlines kept.
+priv fn layout_verified(src: str) -> Built {
+    let first = match layout_pass(src, false) {
+        .Built { text } => text,
+        .LexFailed { at } => return Built.Refused { reason: FormatRefusal.LexError { at } },
+        .ParseFailed { at } => return Built.Refused { reason: FormatRefusal.ParseError { at } },
+    }
+    match verify_candidate(src, first) {
+        Option.None => return Built.Text { text: first },
+        Option.Some(reason) => {
+            if !(reason is FormatRefusal.SyntaxChanged) {
+                return Built.Refused { reason }
+            }
+        },
+    }
+    let kept = match layout_pass(src, true) {
+        .Built { text } => text,
+        .LexFailed { at } => return Built.Refused { reason: FormatRefusal.LexError { at } },
+        .ParseFailed { at } => return Built.Refused { reason: FormatRefusal.ParseError { at } },
+    }
+    match verify_candidate(src, kept) {
+        Option.None => Built.Text { text: kept },
+        Option.Some(reason) => Built.Refused { reason },
+    }
+}
+
+/// Format `src` canonically; verifies tokens, parsed structure, and idempotence before returning.
+pub fn format_source(src: str) -> FormatOutcome {
+    let candidate = match layout_verified(src) {
+        .Text { text } => text,
+        .Refused { reason } => return FormatOutcome.Refused { reason },
+    }
+    let second = match layout_verified(candidate) {
+        .Text { text } => text,
+        .Refused { reason } => return FormatOutcome.Refused { reason },
+    }
+    if second != candidate {
+        return FormatOutcome.Refused { reason: FormatRefusal.NotIdempotent }
+    }
+    if candidate == src {
+        FormatOutcome.Unchanged
+    } else {
+        FormatOutcome.Formatted { text: candidate }
+    }
+}

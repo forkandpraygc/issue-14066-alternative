@@ -1,0 +1,393 @@
+/// Structural classification of a format lex against its parsed `Surface`: mandatory line breaks,
+/// multiline block brace pairs, and token roles that spacing needs (unary, generic angle, pipes).
+namespace blood.print.format;
+
+/// Sentinel for "no matching item/token" in index vectors.
+priv const NO_INDEX: u32 = std.u32.MAX;
+
+/// Layout-relevant annotations, indexed by format-lex item index.
+priv struct LayoutPlan {
+    priv items: Vec<blood.FormatLexItem>,
+    priv toks: TokenMap,
+    priv pair: Vec<u32>,
+    priv break_before: Vec<u8>,
+    priv block_open: Vec<u8>,
+    priv block_close: Vec<u8>,
+    priv unary: Vec<u8>,
+    priv generic: Vec<u8>,
+    priv pipe_open: Vec<u8>,
+    priv pipe_close: Vec<u8>,
+    priv path_head: Vec<u8>,
+    priv preserve_newlines: bool,
+}
+
+priv fn build_plan(move items: Vec<blood.FormatLexItem>, surface: blood.Surface) -> LayoutPlan {
+    let n = items.len()
+    let toks = build_tokens(items)
+    let pair = build_pairs(items, toks)
+    let plan = LayoutPlan {
+        items,
+        toks,
+        pair,
+        break_before: zero_flags(n),
+        block_open: zero_flags(n),
+        block_close: zero_flags(n),
+        unary: zero_flags(n),
+        generic: zero_flags(n),
+        pipe_open: zero_flags(n),
+        pipe_close: zero_flags(n),
+        path_head: zero_flags(n),
+        preserve_newlines: false,
+    }
+    annotate(mut plan, surface)
+    plan
+}
+
+priv fn build_pairs(items: Vec<blood.FormatLexItem>, toks: TokenMap) -> Vec<u32> {
+    let count = tok_count(toks)
+    let pair_tok = filled_u32(count, NO_INDEX)
+    let stack: Vec<u64> = []
+    for ord in 0..count {
+        let lex = toks.lex[ord]
+        let p = match lex_punct(items, lex) {
+            Option.Some(p) => p,
+            Option.None => continue,
+        }
+        if p is blood.Punct.LParen || p is blood.Punct.LBracket || p is blood.Punct.LBrace {
+            stack.push(ord)
+        } else if p is blood.Punct.RParen || p is blood.Punct.RBracket || p is blood.Punct.RBrace {
+            let top = stack.pop() ?? continue
+            let open_lex = toks.lex[top]
+            let open_p = match lex_punct(items, open_lex) {
+                Option.Some(open_p) => open_p,
+                Option.None => continue,
+            }
+            let ok = match p {
+                blood.Punct.RParen => open_p is blood.Punct.LParen,
+                blood.Punct.RBracket => open_p is blood.Punct.LBracket,
+                blood.Punct.RBrace => open_p is blood.Punct.LBrace,
+                _ => false,
+            }
+            if ok {
+                pair_tok[top] = ord.to_u32()
+                pair_tok[ord] = top.to_u32()
+            }
+        }
+    }
+    let pair = filled_u32(items.len(), NO_INDEX)
+    for ord in 0..count {
+        let m = pair_tok[ord]
+        if m != NO_INDEX {
+            let lex = toks.lex[ord]
+            let other = toks.lex[m.to_u64()]
+            pair[lex] = other.to_u32()
+        }
+    }
+    pair
+}
+
+priv fn lex_is_punct(items: Vec<blood.FormatLexItem>, lex: u64, want: blood.Punct) -> bool {
+    match lex_punct(items, lex) {
+        Option.Some(p) => p == want,
+        Option.None => false,
+    }
+}
+
+priv fn is_angle_punct(p: blood.Punct) -> bool {
+    p is blood.Punct.Lt || p is blood.Punct.Gt || p is blood.Punct.Shl || p is blood.Punct.Shr
+}
+
+/// Mark a forced break before the token starting exactly at `at`.
+priv fn mark_break_at(mut plan: LayoutPlan, at: u32) {
+    let ord = tok_exact(plan.toks, at) ?? return
+    let lex = plan.toks.lex[ord]
+    plan.break_before[lex] = 1u8
+}
+
+/// Mark a forced break before token ordinal `ord`.
+priv fn mark_break_ord(mut plan: LayoutPlan, ord: u64) {
+    let lex = plan.toks.lex[ord]
+    plan.break_before[lex] = 1u8
+}
+
+/// Mark a block pair whose closing brace ends at `span.hi` (the opening brace is its match).
+priv fn mark_trailing_block(mut plan: LayoutPlan, span: blood.TextSpan) {
+    let close_ord = tok_ending(plan.toks, span.hi) ?? return
+    let close_lex = plan.toks.lex[close_ord]
+    if !lex_is_punct(plan.items, close_lex, blood.Punct.RBrace) { return }
+    let open_raw = plan.pair[close_lex]
+    if open_raw == NO_INDEX { return }
+    let open_lex = open_raw.to_u64()
+    if !lex_is_punct(plan.items, open_lex, blood.Punct.LBrace) { return }
+    if close_lex > open_lex + 1u64 {
+        plan.block_open[open_lex] = 1u8
+        plan.block_close[close_lex] = 1u8
+    }
+}
+
+/// Mark a block pair whose opening brace starts at `span.lo` and closing brace ends at `span.hi`.
+priv fn mark_leading_block(mut plan: LayoutPlan, span: blood.TextSpan) {
+    let open_ord = tok_exact(plan.toks, span.lo) ?? return
+    let open_lex = plan.toks.lex[open_ord]
+    if !lex_is_punct(plan.items, open_lex, blood.Punct.LBrace) { return }
+    let close_ord = tok_ending(plan.toks, span.hi) ?? return
+    let close_lex = plan.toks.lex[close_ord]
+    if plan.pair[open_lex] != close_lex.to_u32() { return }
+    if close_lex > open_lex + 1u64 {
+        plan.block_open[open_lex] = 1u8
+        plan.block_close[close_lex] = 1u8
+    }
+}
+
+priv fn expr_span(surface: blood.Surface, id: blood.SurfaceExprId) -> blood.TextSpan {
+    surface.exprs[id.index()].span
+}
+
+priv fn mark_body_break(mut plan: LayoutPlan, surface: blood.Surface, body: blood.SurfaceExprId) {
+    let sp = expr_span(surface, body)
+    if sp.hi > sp.lo { mark_break_at(mut plan, sp.lo) }
+}
+
+priv fn mark_arm_list(mut plan: LayoutPlan, surface: blood.Surface, span: blood.TextSpan, arms: Vec<blood.SurfaceArm>, pass_on: bool) {
+    mark_trailing_block(mut plan, span)
+    for arm in arms {
+        let ps = surface.pats[arm.pat.index()].span
+        mark_break_at(mut plan, ps.lo)
+    }
+    if pass_on { mark_pass_on_arm(mut plan, span) }
+}
+
+/// The `_ => ?` catch arm is not stored in `SurfaceArm`; break before its top-level wildcard.
+priv fn mark_pass_on_arm(mut plan: LayoutPlan, span: blood.TextSpan) {
+    let close_ord = tok_ending(plan.toks, span.hi) ?? return
+    let close_lex = plan.toks.lex[close_ord]
+    let open_raw = plan.pair[close_lex]
+    if open_raw == NO_INDEX { return }
+    let open_lex = open_raw.to_u64()
+    let depth: u64 = 0u64
+    let lex = open_lex + 1u64
+    while lex < close_lex {
+        match lex_tok(plan.items, lex) {
+            Option.Some(kind) => match kind {
+                blood.Tok.Keyword { k } => if k is blood.Keyword.Wild && depth == 0u64 {
+                    plan.break_before[lex] = 1u8
+                    break
+                },
+                blood.Tok.Punct { p } => if p is blood.Punct.LParen || p is blood.Punct.LBracket || p is blood.Punct.LBrace {
+                    depth = depth + 1u64
+                } else if p is blood.Punct.RParen || p is blood.Punct.RBracket || p is blood.Punct.RBrace {
+                    if depth > 0u64 { depth = depth - 1u64 }
+                },
+                _ => (),
+            },
+            Option.None => (),
+        }
+        lex = lex + 1u64
+    }
+}
+
+priv fn mark_simple_arms(mut plan: LayoutPlan, surface: blood.Surface, span: blood.TextSpan, arms: Vec<blood.SurfaceExprId>) {
+    mark_trailing_block(mut plan, span)
+    for id in arms {
+        let sp = expr_span(surface, id)
+        mark_break_at(mut plan, sp.lo)
+    }
+}
+
+priv fn mark_path_head(mut plan: LayoutPlan, at: u32) {
+    let ord = tok_exact(plan.toks, at) ?? return
+    let lex = plan.toks.lex[ord]
+    plan.path_head[lex] = 1u8
+}
+
+priv fn mark_unary_start(mut plan: LayoutPlan, at: u32) {
+    let ord = tok_exact(plan.toks, at) ?? return
+    let lex = plan.toks.lex[ord]
+    match lex_punct(plan.items, lex) {
+        Option.Some(p) => if p is blood.Punct.Minus || p is blood.Punct.Plus || p is blood.Punct.Bang || p is blood.Punct.Tilde {
+            plan.unary[lex] = 1u8
+        },
+        Option.None => (),
+    }
+}
+
+/// Mark every angle token inside `span` as generic (a type path's arguments cannot hold comparisons).
+priv fn mark_angles_in_span(mut plan: LayoutPlan, span: blood.TextSpan) {
+    let start = tok_first_at_or_after(plan.toks, span.lo) ?? return
+    let count = tok_count(plan.toks)
+    let ord = start
+    while ord < count && plan.toks.starts[ord] < span.hi {
+        let lex = plan.toks.lex[ord]
+        match lex_punct(plan.items, lex) {
+            Option.Some(p) => if is_angle_punct(p) { plan.generic[lex] = 1u8 },
+            Option.None => (),
+        }
+        ord = ord + 1u64
+    }
+}
+
+/// Mark one balanced `<...>` angle range as generic, starting at `open_ord`.
+priv fn mark_angle_range(mut plan: LayoutPlan, open_ord: u64) {
+    let count = tok_count(plan.toks)
+    let depth: u64 = 0u64
+    let ord = open_ord
+    while ord < count {
+        let lex = plan.toks.lex[ord]
+        match lex_punct(plan.items, lex) {
+            Option.Some(p) => {
+                if p is blood.Punct.Lt {
+                    plan.generic[lex] = 1u8
+                    depth = depth + 1u64
+                } else if p is blood.Punct.Shl {
+                    plan.generic[lex] = 1u8
+                    depth = depth + 2u64
+                } else if p is blood.Punct.Gt {
+                    plan.generic[lex] = 1u8
+                    if depth == 0u64 { break }
+                    depth = depth - 1u64
+                    if depth == 0u64 { break }
+                } else if p is blood.Punct.Shr {
+                    plan.generic[lex] = 1u8
+                    if depth <= 2u64 { break }
+                    depth = depth - 2u64
+                }
+            }
+            Option.None => (),
+        }
+        ord = ord + 1u64
+    }
+}
+
+priv fn mark_generic_list(mut plan: LayoutPlan, generics: Vec<blood.SurfaceGeneric>) {
+    if generics.len() == 0u64 { return }
+    let first_lo = generics[0].span.lo
+    let first_ord = tok_exact(plan.toks, first_lo) ?? return
+    let open_ord = tok_prev(first_ord) ?? return
+    let open_lex = plan.toks.lex[open_ord]
+    if !lex_is_punct(plan.items, open_lex, blood.Punct.Lt) { return }
+    mark_angle_range(mut plan, open_ord)
+}
+
+priv fn mark_call_type_args(mut plan: LayoutPlan, surface: blood.Surface, args: Vec<blood.SurfaceTyId>) {
+    if args.len() == 0u64 { return }
+    let first_lo = surface.types[args[0].index()].span.lo
+    let first_ord = tok_exact(plan.toks, first_lo) ?? return
+    let open_ord = tok_prev(first_ord) ?? return
+    let open_lex = plan.toks.lex[open_ord]
+    if !lex_is_punct(plan.items, open_lex, blood.Punct.Lt) { return }
+    mark_angle_range(mut plan, open_ord)
+}
+
+priv fn annotate(mut plan: LayoutPlan, surface: blood.Surface) {
+    // Expression structure: blocks, statement chains, arms, unary operators, closures.
+    for i in 0..surface.exprs.len() {
+        let e = surface.exprs[i]
+        match e.kind {
+            blood.SurfaceExprKind.Block { stmts, tail } => {
+                mark_leading_block(mut plan, e.span)
+                for stmt in stmts {
+                    let sp = expr_span(surface, stmt)
+                    mark_break_at(mut plan, sp.lo)
+                }
+                match tail {
+                    Option.Some(t) => {
+                        let sp = expr_span(surface, t)
+                        if sp.lo > e.span.lo && sp.hi > sp.lo { mark_break_at(mut plan, sp.lo) }
+                    }
+                    Option.None => (),
+                }
+            }
+            blood.SurfaceExprKind.Let { body, .. } => mark_body_break(mut plan, surface, body),
+            blood.SurfaceExprKind.LetPat { body, .. } => mark_body_break(mut plan, surface, body),
+            blood.SurfaceExprKind.Defer { body, .. } => mark_body_break(mut plan, surface, body),
+            blood.SurfaceExprKind.Errdefer { body, .. } => mark_body_break(mut plan, surface, body),
+            blood.SurfaceExprKind.Match { arms, .. } => mark_arm_list(mut plan, surface, e.span, arms, false),
+            blood.SurfaceExprKind.Try { arms, pass_on, .. } => mark_arm_list(mut plan, surface, e.span, arms, pass_on),
+            blood.SurfaceExprKind.All { arms } => mark_simple_arms(mut plan, surface, e.span, arms),
+            blood.SurfaceExprKind.Race { arms, .. } => mark_simple_arms(mut plan, surface, e.span, arms),
+            blood.SurfaceExprKind.Path { .. } => mark_path_head(mut plan, e.span.lo),
+            blood.SurfaceExprKind.Unary { .. } => mark_unary_start(mut plan, e.span.lo),
+            blood.SurfaceExprKind.Lit { .. } => mark_unary_start(mut plan, e.span.lo),
+            blood.SurfaceExprKind.Closure { params, body, .. } => {
+                mark_closure_pipes(mut plan, surface, e.span, body)
+                let _ = params
+            }
+            blood.SurfaceExprKind.Call { type_args, .. } => mark_call_type_args(mut plan, surface, type_args),
+            blood.SurfaceExprKind.DotCall { type_args, .. } => mark_call_type_args(mut plan, surface, type_args),
+            blood.SurfaceExprKind.Applied { type_args, .. } => mark_call_type_args(mut plan, surface, type_args),
+            _ => (),
+        }
+    }
+    // Type paths with arguments use tight generic angle brackets.
+    for i in 0..surface.types.len() {
+        let ty = surface.types[i]
+        match ty.kind {
+            blood.SurfaceTypeKind.Path { args, .. } => if args.len() > 0u64 { mark_angles_in_span(mut plan, ty.span) },
+            _ => (),
+        }
+    }
+    // Items and members: line-start structure, attribute lines, member-container bodies, generic lists.
+    for i in 0..surface.items.len() { annotate_item(mut plan, surface.items[i]) }
+    for i in 0..surface.members.len() { annotate_item(mut plan, surface.members[i]) }
+    for i in 0..surface.scopes.len() { mark_break_at(mut plan, surface.scopes[i].span.lo) }
+}
+
+priv fn annotate_item(mut plan: LayoutPlan, item: blood.SurfaceItem) {
+    mark_break_at(mut plan, item.span.lo)
+    mark_generic_list(mut plan, item.generics)
+    for attr in item.attrs { mark_attr_layout(mut plan, attr.span) }
+    match item.kind {
+        blood.SurfaceItemKind.Fn { generics, .. } => mark_generic_list(mut plan, generics),
+        blood.SurfaceItemKind.Sig { generics, .. } => mark_generic_list(mut plan, generics),
+        blood.SurfaceItemKind.Trait { generics, .. } => {
+            mark_generic_list(mut plan, generics)
+            mark_trailing_block(mut plan, item.span)
+        }
+        blood.SurfaceItemKind.Impl { generics, .. } => {
+            mark_generic_list(mut plan, generics)
+            mark_trailing_block(mut plan, item.span)
+        }
+        blood.SurfaceItemKind.DerivedImpl { generics, .. } => mark_generic_list(mut plan, generics),
+        blood.SurfaceItemKind.Service { .. } => mark_trailing_block(mut plan, item.span),
+        blood.SurfaceItemKind.Layer { forward, .. } => {
+            mark_trailing_block(mut plan, item.span)
+            match forward {
+                Option.Some(sp) => mark_break_at(mut plan, sp.lo),
+                Option.None => (),
+            }
+        }
+        blood.SurfaceItemKind.Enum { .. } => (),
+        blood.SurfaceItemKind.Struct { .. } => (),
+        _ => (),
+    }
+}
+
+/// Attributes attached to a declaration take their own line directly above it.
+priv fn mark_attr_layout(mut plan: LayoutPlan, span: blood.TextSpan) {
+    mark_break_at(mut plan, span.lo)
+    match tok_first_at_or_after(plan.toks, span.hi) {
+        Option.Some(ord) => mark_break_ord(mut plan, ord),
+        Option.None => (),
+    }
+}
+
+/// `|x: T|` closure pipes: no space inside the parameter list.
+priv fn mark_closure_pipes(mut plan: LayoutPlan, surface: blood.Surface, span: blood.TextSpan, body: blood.SurfaceExprId) {
+    let start_ord = tok_exact(plan.toks, span.lo) ?? return
+    let start_lex = plan.toks.lex[start_ord]
+    if !lex_is_punct(plan.items, start_lex, blood.Punct.Pipe) { return }
+    let body_span = expr_span(surface, body)
+    let count = tok_count(plan.toks)
+    plan.pipe_open[start_lex] = 1u8
+    let last_pipe: Option<u64> = Option.None
+    let ord = start_ord + 1u64
+    while ord < count && plan.toks.starts[ord] < body_span.lo {
+        let lex = plan.toks.lex[ord]
+        if lex_is_punct(plan.items, lex, blood.Punct.Pipe) { last_pipe = Option.Some(lex) }
+        ord = ord + 1u64
+    }
+    match last_pipe {
+        Option.Some(lex) => plan.pipe_close[lex] = 1u8,
+        Option.None => (),
+    }
+}

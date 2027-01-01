@@ -1,0 +1,129 @@
+/// Token and comment helpers shared by the formatter's classification and rules stages.
+namespace blood.print.format;
+
+/// Significant tokens of a format lex, indexed by token ordinal and mapped back to lex items.
+priv struct TokenMap {
+    priv lex: Vec<u64>,
+    priv starts: Vec<u32>,
+    priv ends: Vec<u32>,
+}
+
+priv fn build_tokens(items: Vec<blood.FormatLexItem>) -> TokenMap {
+    let lex: Vec<u64> = []
+    let starts: Vec<u32> = []
+    let ends: Vec<u32> = []
+    for i in 0..items.len() {
+        let it = items[i]
+        match it.kind {
+            blood.FormatLexItemKind.Token { .. } => {
+                lex.push(i)
+                starts.push(it.span.lo)
+                ends.push(it.span.hi)
+            }
+            blood.FormatLexItemKind.LineComment => (),
+            blood.FormatLexItemKind.DocComment => (),
+        }
+    }
+    TokenMap { lex, starts, ends }
+}
+
+priv fn tok_count(t: TokenMap) -> u64 { t.starts.len() }
+
+priv fn tok_lex(t: TokenMap, ord: u64) -> u64 { t.lex[ord] }
+
+/// Token ordinal whose span starts exactly at `at`, if any.
+priv fn tok_exact(t: TokenMap, at: u32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = t.starts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if t.starts[mid] < at { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < t.starts.len() && t.starts[lo] == at { Option.Some(lo) } else { Option.None }
+}
+
+/// Token ordinal whose span ends exactly at `end`, if any.
+priv fn tok_ending(t: TokenMap, end: u32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = t.starts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if t.starts[mid] < end { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { return Option.None }
+    let idx = lo - 1u64
+    if t.ends[idx] == end { Option.Some(idx) } else { Option.None }
+}
+
+/// First token ordinal starting at or after `at`.
+priv fn tok_first_at_or_after(t: TokenMap, at: u32) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = t.starts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if t.starts[mid] < at { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < t.starts.len() { Option.Some(lo) } else { Option.None }
+}
+
+priv fn tok_prev(ord: u64) -> Option<u64> {
+    if ord == 0u64 { Option.None } else { Option.Some(ord - 1u64) }
+}
+
+/// The token kind of a lex item, if it is a significant token.
+priv fn lex_tok(items: Vec<blood.FormatLexItem>, lex: u64) -> Option<blood.Tok> {
+    match items[lex].kind {
+        blood.FormatLexItemKind.Token { kind } => Option.Some(kind),
+        blood.FormatLexItemKind.LineComment => Option.None,
+        blood.FormatLexItemKind.DocComment => Option.None,
+    }
+}
+
+priv fn lex_punct(items: Vec<blood.FormatLexItem>, lex: u64) -> Option<blood.Punct> {
+    match items[lex].kind {
+        blood.FormatLexItemKind.Token { kind } => match kind {
+            blood.Tok.Punct { p } => Option.Some(p),
+            _ => Option.None,
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn punct_is(p: blood.Punct, want: blood.Punct) -> bool { p == want }
+
+priv fn is_comment_item(it: blood.FormatLexItem) -> bool {
+    match it.kind {
+        blood.FormatLexItemKind.Token { .. } => false,
+        blood.FormatLexItemKind.LineComment => true,
+        blood.FormatLexItemKind.DocComment => true,
+    }
+}
+
+priv fn is_line_comment(it: blood.FormatLexItem) -> bool {
+    it.kind is blood.FormatLexItemKind.LineComment
+}
+
+priv fn is_doc_comment(it: blood.FormatLexItem) -> bool {
+    it.kind is blood.FormatLexItemKind.DocComment
+}
+
+/// Zero-filled byte flags of length `n`.
+priv fn zero_flags(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0..n { v.push(0u8) }
+    v
+}
+
+/// `u32` vector filled with `fill`.
+priv fn filled_u32(n: u64, fill: u32) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for _ in 0..n { v.push(fill) }
+    v
+}
+
+/// Whether `text` ends with `\n` or `\r`.
+priv fn text_ends_break(text: str) -> bool {
+    if text.len == 0u64 { return false }
+    let b = text.byte(text.len - 1u64)
+    b == 10u8 || b == 13u8
+}

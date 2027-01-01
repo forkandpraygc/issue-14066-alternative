@@ -1,0 +1,140 @@
+namespace blood.print.format;
+
+priv fn fmt(src: str) -> str {
+    match format_source(src) {
+        .Unchanged => src.clone(),
+        .Formatted { text } => text,
+        .Refused { reason } => { let _ = reason; assert false; "" }
+    }
+}
+
+priv fn fmt_err(src: str) -> FormatRefusal {
+    match format_source(src) {
+        .Refused { reason } => reason,
+        _ => { assert false; FormatRefusal.TokensChanged }
+    }
+}
+
+test "format source normalizes spacing and mandatory block layout" {
+    assert fmt("fn  f( a:u64,b:u64)->u64{let x=a+b\nx}") == "fn f(a: u64, b: u64) -> u64 {\n    let x = a + b\n    x\n}\n"
+    assert fmt("pub struct P { x: u64, y: u64 }") == "pub struct P { x: u64, y: u64 }\n"
+    assert fmt("fn e() {}") == "fn e() {}\n"
+    assert fmt("fn a() { 1 }\nfn b() {\n    2\n}\n") == "fn a() {\n    1\n}\nfn b() {\n    2\n}\n"
+    assert fmt("fn f() { if x { 1 } else if y { 2 } else { 3 } }") == "fn f() {\n    if x {\n        1\n    } else if y {\n        2\n    } else {\n        3\n    }\n}\n"
+    assert fmt("fn f() { match x { .A => 1, .B => { 2 }, } }") == "fn f() {\n    match x {\n        .A => 1,\n        .B => {\n            2\n        },\n    }\n}\n"
+    assert fmt("fn f() {\n    -x\n    !ok\n    a..b\n    x is .Some(v)\n    for i in 0..n { 1 }\n    f(x)\n    let t: Vec<u8> = y\n    let p = P { ..Base }\n}\n") == "fn f() {\n    -x\n    !ok\n    a..b\n    x is .Some(v)\n    for i in 0..n {\n        1\n    }\n    f(x)\n    let t: Vec<u8> = y\n    let p = P { ..Base }\n}\n"
+    assert fmt("@derive(Copy)\nstruct P { x: u64 }\n@attr(a: 1)\nstruct Q { x: u64 }\n") == "@derive(Copy)\nstruct P { x: u64 }\n@attr(a: 1)\nstruct Q { x: u64 }\n"
+}
+
+test "format source preserves comments, blank-line presence, and doc attachment" {
+    assert fmt("fn f() { // tail\n    let x = 1 // one\n    x\n}\n") == "fn f() { // tail\n    let x = 1 // one\n    x\n}\n"
+    assert fmt("fn f() {\n// c\n    1\n}\n") == "fn f() {\n    // c\n    1\n}\n"
+    assert fmt("fn f() {\n    g(\n        // c\n    )\n    [\n        // c\n    ]\n}\n") == "fn f() {\n    g(\n    // c\n    )\n    [\n    // c\n    ]\n}\n"
+    assert fmt("/// docs\n@derive(Copy)\nstruct P { x: u64 }\n") == "/// docs\n@derive(Copy)\nstruct P { x: u64 }\n"
+    assert fmt("fn a() {}\n\n/// docs\nstruct P { x: u64 }\n") == "fn a() {}\n\n/// docs\nstruct P { x: u64 }\n"
+    assert fmt("/// docs\n@derive(Copy)\n\nstruct P { x: u64 }\n") == "/// docs\n@derive(Copy)\n\nstruct P { x: u64 }\n"
+    assert fmt("fn a() {}\n\n\n\nfn b() {}\n") == "fn a() {}\n\nfn b() {}\n"
+    assert fmt("fn a() {}\n\nfn b() {}\n") == "fn a() {}\n\nfn b() {}\n"
+    assert fmt("fn f() {\n\n    1\n\n}\n") == "fn f() {\n    1\n}\n"
+}
+
+test "format source preserves literals, header, and line endings" {
+    assert fmt("fn f() {\n    let s = r#\"line1\n        line2\"#\n    s\n}\n") == "fn f() {\n    let s = r#\"line1\n        line2\"#\n    s\n}\n"
+    let interp = r#"let s = "hi $name (${u.age + 1})""#
+    let isrc = "fn f() {\n    ${interp}\n    s\n}\n"
+    assert fmt(isrc) == isrc
+    assert fmt("fn f(){let x=1\r\nx}\r\n") == "fn f() {\r\n    let x = 1\r\n    x\r\n}\r\n"
+    let mixed = fmt("fn f(){\r\n    let x = 1\n    x\r\n}\n")
+    assert mixed == "fn f() {\n    let x = 1\n    x\n}\n"
+    assert fmt("#!/usr/bin/env blood\nfn f(){}\n") == "#!/usr/bin/env blood\nfn f() {}\n"
+    let bom = "\u{feff}"
+    let out = fmt("${bom}fn f(){}\n")
+    assert out.byte(0u64) == 0xEFu8 && out.byte(1u64) == 0xBBu8 && out.byte(2u64) == 0xBFu8
+    assert out == "${bom}fn f() {}\n"
+    assert format_source("") is FormatOutcome.Unchanged
+    match format_source("  \n\n") {
+        .Formatted { text } => assert text == "",
+        _ => assert false,
+    }
+    assert fmt("// a\n") == "// a\n"
+    assert fmt("// a") == "// a\n"
+    assert format_source("#!/usr/bin/env blood\n") is FormatOutcome.Unchanged
+}
+
+test "format source refuses invalid input and reports unchanged canonical input" {
+    match fmt_err("fn f( {\n") {
+        FormatRefusal.ParseError { .. } => (),
+        _ => assert false,
+    }
+    match fmt_err("fn f() {\n") {
+        FormatRefusal.ParseError { .. } => (),
+        _ => assert false,
+    }
+    assert format_source("") is FormatOutcome.Unchanged
+    assert format_source("fn f() {}\n") is FormatOutcome.Unchanged
+    match format_source("fn f() {}") {
+        .Formatted { text } => assert text == "fn f() {}\n",
+        _ => assert false,
+    }
+    match format_source("fn f() {}\n\n") {
+        .Formatted { text } => assert text == "fn f() {}\n",
+        _ => assert false,
+    }
+    let long_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert fmt("fn f() {\n    ${long_id}\n}\n") == "fn f() {\n    ${long_id}\n}\n"
+    let long_str = "\"${long_id}${long_id}\""
+    assert fmt("fn f() {\n    let s = ${long_str}\n}\n") == "fn f() {\n    let s = ${long_str}\n}\n"
+    let wide = "fn f() { let s = ${long_str} }\n"
+    match format_source(wide) {
+        .Refused { reason } => { let _ = reason; assert false },
+        .Unchanged => assert false,
+        .Formatted { text } => assert text.contains("fn f() {\n    let s = "),
+    }
+}
+
+test "format source keeps newline-sensitive constructs parse-equivalent" {
+    for src: str in [
+        "fn f() -> u64 {\n    fail\n        .value()\n}\n",
+        "fn f() {\n    assert .Some(1) == x\n}\n",
+        "fn f() -> u64 {\n    assert\n        .foo\n}\n",
+        "fn f() -> u64 {\n    x\n        .foo()\n}\n",
+        "fn f() -> i64 {\n    g()\n    -2\n}\n",
+        "fn f() {\n    let .Some(v) = x else { return }\n    v\n}\n",
+        "fn f() {\n    let t = (x,)\n    t\n}\n",
+        "fn f() {\n    g(a, b,)\n}\n",
+        "fn f() {\n    let g = || {}\n}\n",
+        "fn f() {\n    g(\n        a\n        -1\n    )\n}\n",
+    ] {
+        let ok = match format_source(src) {
+            .Refused { reason } => { let _ = reason; false },
+            .Unchanged => true,
+            .Formatted { text } => text.len > 0u64,
+        }
+        assert ok
+    }
+}
+
+test "format source is idempotent and preserves tokens" {
+    for src: str in [
+        "fn  f( a:u64,b:u64)->u64{let x=a+b\nx}",
+        "pub struct P { x: u64, y: u64 }",
+        "fn e() {}",
+        "fn a() { 1 }\nfn b() {\n    2\n}\n",
+        "fn f() { if x { 1 } else if y { 2 } else { 3 } }",
+        "fn f() { match x { .A => 1, .B => { 2 }, } }",
+        "fn f() { // tail\n    let x = 1 // one\n    x\n}\n",
+        "fn f() {\n    g(\n        // c\n    )\n}\n",
+        "fn a() {}\n\n/// docs\nstruct P { x: u64 }\n",
+        "fn f(){let x=1\r\nx}\r\n",
+        "#!/usr/bin/env blood\nfn f(){}\n",
+        "fn f() -> u64 {\n    fail\n        .value()\n}\n",
+        "fn f() {\n    let .Some(v) = x else { return }\n    v\n}\n",
+        "fn f() {\n    let t = (x,)\n    t\n}\n",
+        "fn f() {\n    g(a, b,)\n}\n",
+        "fn f() {\n    g(\n        a\n        -1\n    )\n}\n",
+    ] {
+        let once = fmt(src)
+        assert fmt(once) == once
+        assert verify_candidate(src, once) is Option.None
+    }
+}

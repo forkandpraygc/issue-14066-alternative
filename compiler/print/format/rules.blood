@@ -1,0 +1,267 @@
+/// Canonical token spacing and LayoutPlan-to-Doc construction for the source formatter.
+namespace blood.print.format;
+
+priv struct Frame {
+    priv parts: Vec<Doc>,
+}
+
+priv struct DocBuild {
+    priv frames: Vec<Frame>,
+    priv line_open: bool,
+    priv after_comment: bool,
+    priv pending_open: bool,
+    priv prev_tok: Option<u64>,
+}
+
+priv fn punct_eq(kind: blood.Tok, want: blood.Punct) -> bool {
+    match kind {
+        blood.Tok.Punct { p } => p == want,
+        _ => false,
+    }
+}
+
+priv fn tok_value_word(kind: blood.Tok) -> bool {
+    match kind {
+        blood.Tok.Word => true,
+        blood.Tok.Number => true,
+        blood.Tok.Quoted => true,
+        blood.Tok.Bytes => true,
+        blood.Tok.CStr => true,
+        blood.Tok.Char => true,
+        blood.Tok.Pin => true,
+        blood.Tok.Keyword { k } => k is blood.Keyword.True || k is blood.Keyword.False
+            || k is blood.Keyword.SelfValue || k is blood.Keyword.SelfType,
+        _ => false,
+    }
+}
+
+priv fn tok_value_end(kind: blood.Tok) -> bool {
+    if tok_value_word(kind) { return true }
+    match kind {
+        blood.Tok.Punct { p } => p is blood.Punct.RParen || p is blood.Punct.RBracket
+            || p is blood.Punct.RBrace || p is blood.Punct.Question,
+        _ => false,
+    }
+}
+
+/// Kind of the previous significant token before `lex`, skipping comments.
+priv fn prev_token_kind(items: Vec<blood.FormatLexItem>, lex: u64) -> Option<blood.Tok> {
+    if lex == 0u64 { return Option<blood.Tok>.None }
+    let i = lex
+    while i > 0u64 {
+        i = i - 1u64
+        match items[i].kind {
+            blood.FormatLexItemKind.Token { kind } => return Option.Some(kind),
+            blood.FormatLexItemKind.LineComment => (),
+            blood.FormatLexItemKind.DocComment => (),
+        }
+    }
+    Option<blood.Tok>.None
+}
+
+/// Whether a `?` token is a prefix type relaxation (`?Discard`) rather than postfix try (`x?`).
+priv fn question_is_prefix(plan: LayoutPlan, q_lex: u64) -> bool {
+    match prev_token_kind(plan.items, q_lex) {
+        Option.Some(prev) => !tok_value_end(prev) && !punct_eq(prev, blood.Punct.Gt)
+            && !punct_eq(prev, blood.Punct.Shr),
+        Option.None => true,
+    }
+}
+
+/// Whether a token can sit directly before a call/index paren or bracket with no space.
+priv fn needs_space(plan: LayoutPlan, prev_lex: u64, cur_lex: u64) -> bool {
+    let prev_kind = lex_tok(plan.items, prev_lex) ?? return false
+    let cur_kind = lex_tok(plan.items, cur_lex) ?? return false
+    let prev_generic = plan.generic[prev_lex] != 0u8
+    let cur_generic = plan.generic[cur_lex] != 0u8
+    let prev_generic_close = prev_generic
+        && (punct_eq(prev_kind, blood.Punct.Gt) || punct_eq(prev_kind, blood.Punct.Shr))
+    let prev_generic_open = prev_generic
+        && (punct_eq(prev_kind, blood.Punct.Lt) || punct_eq(prev_kind, blood.Punct.Shl))
+    let prev_value_end = tok_value_end(prev_kind) || prev_generic_close
+    let prev_pipe_close = plan.pipe_close[prev_lex] != 0u8
+
+    // Angle brackets already classified as generic are tight on both sides.
+    if cur_generic { return false }
+    // Closers.
+    if punct_eq(cur_kind, blood.Punct.RParen) || punct_eq(cur_kind, blood.Punct.RBracket) { return false }
+    if punct_eq(cur_kind, blood.Punct.RBrace) { return !punct_eq(prev_kind, blood.Punct.LBrace) }
+    // Separators with no space before.
+    if punct_eq(cur_kind, blood.Punct.Comma) || punct_eq(cur_kind, blood.Punct.Semi)
+        || punct_eq(cur_kind, blood.Punct.Colon) { return false }
+    // Prefix punctuation with no space after.
+    if punct_eq(prev_kind, blood.Punct.Dot) || punct_eq(prev_kind, blood.Punct.At)
+        || punct_eq(prev_kind, blood.Punct.Dollar) || punct_eq(prev_kind, blood.Punct.Range)
+        || punct_eq(prev_kind, blood.Punct.Ellipsis) { return false }
+    // Open paren/bracket interior has no padding; brace interior has one space when flat.
+    if punct_eq(prev_kind, blood.Punct.LParen) || punct_eq(prev_kind, blood.Punct.LBracket) { return false }
+    if punct_eq(prev_kind, blood.Punct.LBrace) { return true }
+    if prev_generic_open { return false }
+    if punct_eq(prev_kind, blood.Punct.Question) && question_is_prefix(plan, prev_lex) { return false }
+    // Closure pipes.
+    if plan.pipe_open[cur_lex] != 0u8 { return !(punct_eq(prev_kind, blood.Punct.LParen) || punct_eq(prev_kind, blood.Punct.LBracket)) }
+    if plan.pipe_close[cur_lex] != 0u8 { return false }
+    if plan.pipe_open[prev_lex] != 0u8 { return false }
+    // Unary prefix operators.
+    let prev_unary = plan.unary[prev_lex] != 0u8 || punct_eq(prev_kind, blood.Punct.Bang)
+        || punct_eq(prev_kind, blood.Punct.Tilde)
+    if prev_unary { return false }
+    let cur_unary = plan.unary[cur_lex] != 0u8 || punct_eq(cur_kind, blood.Punct.Bang)
+        || punct_eq(cur_kind, blood.Punct.Tilde)
+        || ((punct_eq(cur_kind, blood.Punct.Minus) || punct_eq(cur_kind, blood.Punct.Plus)) && !prev_value_end)
+    if cur_unary { return true }
+    // Calls, indexing, tuples and lists attach to a value-like left side.
+    if punct_eq(cur_kind, blood.Punct.LParen) || punct_eq(cur_kind, blood.Punct.LBracket) {
+        if prev_value_end || prev_pipe_close { return false }
+        let call_head = match prev_kind {
+            blood.Tok.ExprHead { k } => k is blood.ExprHead.WithTimeout || k is blood.ExprHead.Scope,
+            _ => false,
+        }
+        return !call_head
+    }
+    if punct_eq(cur_kind, blood.Punct.LBrace) { return true }
+    // Ranges are tight to their endpoints.
+    if punct_eq(cur_kind, blood.Punct.Range) || punct_eq(cur_kind, blood.Punct.Ellipsis) {
+        return !(prev_value_end || prev_pipe_close)
+    }
+    // Member access vs leading-dot variants.
+    if punct_eq(cur_kind, blood.Punct.Dot) {
+        if prev_value_end || prev_pipe_close { return false }
+        let prev_head = match prev_kind {
+            blood.Tok.ExprHead { .. } => true,
+            _ => false,
+        }
+        if prev_head {
+            // `assert`/`fail`/`try` parsed as a path keeps its attached member dot; parsed as a prefix
+            // expression head, a following dot is a separate leading-dot variant operand.
+            return plan.path_head[prev_lex] == 0u8
+        }
+        return true
+    }
+    if punct_eq(cur_kind, blood.Punct.Question) {
+        if prev_value_end || prev_pipe_close { return false }
+        return true
+    }
+    // Binary and assignment/arrow operators.
+    let cur_binary = match cur_kind {
+        blood.Tok.Punct { p } => p is blood.Punct.Plus || p is blood.Punct.Minus
+            || p is blood.Punct.Star || p is blood.Punct.Slash || p is blood.Punct.Percent
+            || p is blood.Punct.Amp || p is blood.Punct.Pipe || p is blood.Punct.Caret
+            || p is blood.Punct.Shl || p is blood.Punct.Shr || p is blood.Punct.Eq
+            || p is blood.Punct.Ne || p is blood.Punct.Le || p is blood.Punct.Ge
+            || p is blood.Punct.And || p is blood.Punct.Or || p is blood.Punct.Coalesce
+            || p is blood.Punct.Assign || p is blood.Punct.FatArrow || p is blood.Punct.Arrow,
+        _ => false,
+    }
+    if cur_binary { return true }
+    true
+}
+
+priv fn push_part(mut b: DocBuild, d: Doc) {
+    let last = b.frames.len() - 1u64
+    b.frames[last].parts.push(d.clone())
+}
+
+priv fn pop_block_frame(mut b: DocBuild) {
+    if b.frames.len() <= 1u64 { return }
+    let frame = b.frames.pop() ?? return
+    let indented = Doc.indent(frame.parts)
+    let last = b.frames.len() - 1u64
+    b.frames[last].parts.push(indented)
+}
+
+priv fn process_lex(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
+    let item = plan.items[lex]
+    let is_comment = is_comment_item(item)
+    let is_close = plan.block_close[lex] != 0u8
+    if is_close { pop_block_frame(mut b) }
+    let trailing = is_line_comment(item) && !item.newline && b.line_open && !b.after_comment
+    let need_break = false
+    let suppress_blank = false
+    if b.after_comment {
+        need_break = true
+        b.after_comment = false
+    }
+    if is_close {
+        need_break = true
+        suppress_blank = true
+    }
+    if !trailing && plan.break_before[lex] != 0u8 { need_break = true }
+    if plan.preserve_newlines && item.newline && !trailing { need_break = true }
+    if b.pending_open {
+        if trailing {
+            b.pending_open = false
+        } else {
+            need_break = true
+            suppress_blank = true
+            b.pending_open = false
+        }
+    }
+    if is_comment && !trailing { need_break = true }
+    if need_break && b.line_open {
+        let blank = item.blank_before && !suppress_blank
+        if blank {
+            push_part(mut b, Doc.line(.Blank))
+        } else {
+            push_part(mut b, Doc.line(.Hard))
+        }
+        b.line_open = false
+    }
+    if is_comment {
+        if trailing && !need_break {
+            if b.line_open { push_part(mut b, Doc.text(" ")) }
+            push_part(mut b, Doc.text(item.text))
+            b.line_open = !text_ends_break(item.text)
+        } else {
+            push_part(mut b, Doc.text(item.text))
+            b.line_open = !text_ends_break(item.text)
+        }
+        b.after_comment = true
+        b.prev_tok = Option<u64>.None
+        return
+    }
+    if b.line_open {
+        match b.prev_tok {
+            Option.Some(prev) => {
+                if needs_space(plan, prev, lex) { push_part(mut b, Doc.text(" ")) }
+            }
+            Option.None => (),
+        }
+    }
+    push_part(mut b, Doc.text(item.text))
+    b.line_open = !text_ends_break(item.text)
+    b.prev_tok = Option.Some(lex)
+    if plan.block_open[lex] != 0u8 {
+        b.frames.push(Frame { parts: [] })
+        b.pending_open = true
+    }
+}
+
+/// Build the full layout document: verbatim header (when any), canonical items, one final break.
+priv fn layout_doc(header: str, plan: LayoutPlan) -> Doc {
+    let n = plan.items.len()
+    if n == 0u64 {
+        if header.len == 0u64 { return Doc.empty() }
+        return Doc.concat([Doc.text(header), Doc.line(.Hard)])
+    }
+    let frames: Vec<Frame> = []
+    frames.push(Frame { parts: [] })
+    let b = DocBuild {
+        frames,
+        line_open: false,
+        after_comment: false,
+        pending_open: false,
+        prev_tok: Option<u64>.None,
+    }
+    if header.len > 0u64 {
+        push_part(mut b, Doc.text(header))
+        if header.contains("#!") {
+            push_part(mut b, Doc.line(.Hard))
+        }
+        b.line_open = false
+    }
+    for lex in 0..n { process_lex(mut b, plan, lex) }
+    if b.line_open { push_part(mut b, Doc.line(.Hard)) }
+    let root = b.frames.pop() ?? Frame { parts: [] }
+    Doc.concat(root.parts)
+}
