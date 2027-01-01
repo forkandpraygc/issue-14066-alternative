@@ -253,6 +253,8 @@ pub struct ServerCapabilities {
     pub document_symbol_provider: bool,
     pub workspace_symbol_provider: bool,
     pub folding_range_provider: bool,
+    pub document_formatting_provider: bool,
+    pub document_range_formatting_provider: bool,
 }
 
 /// Result returned by `initialize`.
@@ -340,6 +342,36 @@ pub struct WorkspaceSymbolParams {
 @derive(std.Json, std.Eq)
 pub struct FoldingRangeParams {
     @std.Json(rename: "textDocument") pub text_document: TextDocumentIdentifier,
+}
+
+/// A single text replacement returned by `textDocument/formatting` or
+/// `textDocument/rangeFormatting`.
+@derive(std.Json, std.Eq)
+pub struct TextEdit {
+    pub range: Range,
+    @std.Json(rename: "newText") pub new_text: str,
+}
+
+/// Formatting settings sent by the client (ignored: canonical style is fixed).
+@derive(std.Json, std.Eq, Copy)
+pub struct FormattingOptions {
+    @std.Json(rename: "tabSize") pub tab_size: u32 = 4u32,
+    @std.Json(rename: "insertSpaces") pub insert_spaces: bool = true,
+}
+
+/// Parameters of `textDocument/formatting`.
+@derive(std.Json, std.Eq)
+pub struct DocumentFormattingParams {
+    @std.Json(rename: "textDocument") pub text_document: TextDocumentIdentifier,
+    pub options: FormattingOptions,
+}
+
+/// Parameters of `textDocument/rangeFormatting`.
+@derive(std.Json, std.Eq)
+pub struct DocumentRangeFormattingParams {
+    @std.Json(rename: "textDocument") pub text_document: TextDocumentIdentifier,
+    pub range: Range,
+    pub options: FormattingOptions,
 }
 
 /// Secondary span and explanation attached to a diagnostic.

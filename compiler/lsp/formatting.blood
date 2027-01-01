@@ -1,0 +1,59 @@
+/// LSP document and range formatting helpers backed by `blood.print.format`.
+namespace blood.lsp;
+
+/// Computes full-document formatting edits for `text` under position encoding `enc`.
+///
+/// Returns `None` when the formatter refuses (LSP `null`), `Some([])` when the text is already
+/// canonical, and one replacement edit over the whole original document otherwise. `options` is
+/// ignored because the canonical style is fixed.
+pub fn formatting_edits(text: str, enc: PositionEncoding, options: FormattingOptions) -> Option<Vec<TextEdit>> {
+    let _ = options
+    match blood.print.format.format_source(text) {
+        blood.print.format.FormatOutcome.Unchanged => Option.Some([]),
+        blood.print.format.FormatOutcome.Formatted { text: formatted } => {
+            let idx: LineIndex = LineIndex.build(text)
+            let end: Position = idx.offset_to_position(text, text.len(), enc)
+            let edit: TextEdit = TextEdit {
+                range: Range { start: Position { line: 0u32, character: 0u32 }, end },
+                new_text: formatted,
+            }
+            Option.Some([edit])
+        },
+        blood.print.format.FormatOutcome.Refused { reason } => {
+            let _ = reason
+            Option.None
+        },
+    }
+}
+
+/// Computes range-formatting edits for the top-level declarations intersecting `range` in `text`.
+///
+/// Returns `None` for a reversed/out-of-range selection or formatter refusal (LSP `null`),
+/// `Some([])` when the selected declarations are already canonical or none intersect the range,
+/// and one replacement edit spanning the affected declarations otherwise.
+pub fn range_formatting_edits(
+    text: str, range: Range, enc: PositionEncoding, options: FormattingOptions,
+) -> Option<Vec<TextEdit>> {
+    let _ = options
+    let idx: LineIndex = LineIndex.build(text)
+    let lo: u64 = idx.position_to_offset(text, range.start, enc)
+    let hi: u64 = idx.position_to_offset(text, range.end, enc)
+    let n: u64 = text.len()
+    if lo > hi || lo > n || hi > n {
+        return Option.None
+    }
+    match blood.print.format.format_range(text, lo, hi) {
+        blood.print.format.RangeFormatOutcome.Unchanged => Option.Some([]),
+        blood.print.format.RangeFormatOutcome.Formatted { lo: new_lo, hi: new_hi, text: new_text } => {
+            let edit: TextEdit = TextEdit {
+                range: idx.span_to_range(text, new_lo, new_hi, enc),
+                new_text,
+            }
+            Option.Some([edit])
+        },
+        blood.print.format.RangeFormatOutcome.Refused { reason } => {
+            let _ = reason
+            Option.None
+        },
+    }
+}

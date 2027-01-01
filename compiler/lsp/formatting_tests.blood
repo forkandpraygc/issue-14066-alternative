@@ -1,0 +1,166 @@
+/// Unit tests for LSP document and range formatting helpers in `blood.lsp`.
+namespace blood.lsp;
+
+priv fn fmt_test_pos(line: u32, character: u32) -> Position {
+    Position { line, character }
+}
+
+priv fn fmt_test_range(sl: u32, sc: u32, el: u32, ec: u32) -> Range {
+    Range { start: fmt_test_pos(sl, sc), end: fmt_test_pos(el, ec) }
+}
+
+priv fn fmt_test_at(src: str, needle: str) -> u64 {
+    try { std.text.find(src, needle)? } catch { std.NotFound => 0u64 }
+}
+
+test "formatting edits whole document: unchanged, changed, refused" {
+    let canonical: str = "fn f() {}\n"
+    match formatting_edits(canonical, PositionEncoding.Utf16, FormattingOptions {}) {
+        Option.Some(edits) => assert edits.len() == 0u64,
+        Option.None => assert false,
+    }
+
+    match formatting_edits("fn f(){1}", PositionEncoding.Utf16, FormattingOptions {}) {
+        Option.Some(edits) => {
+            assert edits.len() == 1u64
+            assert edits[0].new_text == "fn f() {\n    1\n}\n"
+            assert edits[0].range == fmt_test_range(0u32, 0u32, 0u32, 9u32)
+        },
+        Option.None => assert false,
+    }
+
+    match formatting_edits("fn f( {\n", PositionEncoding.Utf16, FormattingOptions {}) {
+        Option.Some(_) => assert false,
+        Option.None => (),
+    }
+
+    match formatting_edits("", PositionEncoding.Utf16, FormattingOptions {}) {
+        Option.Some(edits) => assert edits.len() == 0u64,
+        Option.None => assert false,
+    }
+
+    match formatting_edits("  \n\n", PositionEncoding.Utf16, FormattingOptions {}) {
+        Option.Some(edits) => {
+            assert edits.len() == 1u64
+            assert edits[0].new_text == ""
+            assert edits[0].range == fmt_test_range(0u32, 0u32, 2u32, 0u32)
+        },
+        Option.None => assert false,
+    }
+}
+
+test "range formatting edits only intersecting top-level declarations" {
+    let src = "fn a(){1}\n\nfn b(){2}\n\nfn c(){3}\n"
+    let b_lo = fmt_test_at(src, "fn b")
+    assert b_lo == 11u64
+
+    // Selecting the whole of `b` replaces only `b` on line 2.
+    match range_formatting_edits(
+        src, fmt_test_range(2u32, 0u32, 2u32, 9u32), PositionEncoding.Utf16, FormattingOptions {},
+    ) {
+        Option.Some(edits) => {
+            assert edits.len() == 1u64
+            assert edits[0].range == fmt_test_range(2u32, 0u32, 2u32, 9u32)
+            assert edits[0].new_text == "fn b() {\n    2\n}"
+        },
+        Option.None => assert false,
+    }
+
+    // A range touching only the blank line between declarations selects nothing.
+    match range_formatting_edits(
+        src, fmt_test_range(1u32, 0u32, 1u32, 0u32), PositionEncoding.Utf16, FormattingOptions {},
+    ) {
+        Option.Some(edits) => assert edits.len() == 0u64,
+        Option.None => assert false,
+    }
+
+    // A selection inside `b`'s body expands to the whole declaration.
+    match range_formatting_edits(
+        src, fmt_test_range(2u32, 8u32, 2u32, 9u32), PositionEncoding.Utf16, FormattingOptions {},
+    ) {
+        Option.Some(edits) => {
+            assert edits.len() == 1u64
+            assert edits[0].range == fmt_test_range(2u32, 0u32, 2u32, 9u32)
+            assert edits[0].new_text == "fn b() {\n    2\n}"
+        },
+        Option.None => assert false,
+    }
+
+    // A reversed range is rejected as None (LSP null).
+    match range_formatting_edits(
+        src, fmt_test_range(2u32, 0u32, 0u32, 0u32), PositionEncoding.Utf16, FormattingOptions {},
+    ) {
+        Option.Some(_) => assert false,
+        Option.None => (),
+    }
+
+    // Selecting inside a documented, attributed declaration includes docs and attribute.
+    let docs_src = "/// docs\n@derive(Copy)\nstruct P{x:u64}\n"
+    match range_formatting_edits(
+        docs_src, fmt_test_range(2u32, 9u32, 2u32, 10u32), PositionEncoding.Utf16, FormattingOptions {},
+    ) {
+        Option.Some(edits) => {
+            assert edits.len() == 1u64
+            assert edits[0].range == fmt_test_range(0u32, 0u32, 2u32, 15u32)
+            assert edits[0].new_text == "/// docs\n@derive(Copy)\nstruct P { x: u64 }"
+        },
+        Option.None => assert false,
+    }
+}
+
+test "range formatting maps UTF-16 positions correctly with non-BMP text" {
+    // Line 0 is `fn a(){let s="😀"}`: 14 ASCII bytes before the emoji, then 4-byte emoji,
+    // then `"` and `}`. UTF-16 columns count the emoji as 2 (end column 18); UTF-8 columns
+    // count bytes (end column 20).
+    let src = "fn a(){let s=\"😀\"}\nfn b(){2}\n"
+    let range = fmt_test_range(0u32, 0u32, 0u32, 1u32)
+
+    match range_formatting_edits(src, range, PositionEncoding.Utf16, FormattingOptions {}) {
+        Option.Some(edits) => {
+            assert edits.len() == 1u64
+            assert edits[0].range == fmt_test_range(0u32, 0u32, 0u32, 18u32)
+            assert edits[0].new_text == "fn a() {\n    let s = \"😀\"\n}"
+        },
+        Option.None => assert false,
+    }
+    match range_formatting_edits(src, range, PositionEncoding.Utf8, FormattingOptions {}) {
+        Option.Some(edits) => {
+            assert edits.len() == 1u64
+            assert edits[0].range == fmt_test_range(0u32, 0u32, 0u32, 20u32)
+            assert edits[0].new_text == "fn a() {\n    let s = \"😀\"\n}"
+        },
+        Option.None => assert false,
+    }
+
+    let crlf = "fn a(){1}\r\nfn b(){2}\r\n"
+    let crlf_range = fmt_test_range(1u32, 0u32, 1u32, 9u32)
+    match range_formatting_edits(crlf, crlf_range, PositionEncoding.Utf16, FormattingOptions {}) {
+        Option.Some(edits) => {
+            assert edits.len() == 1u64
+            assert edits[0].range == crlf_range
+            assert edits[0].new_text == "fn b() {\r\n    2\r\n}"
+        },
+        Option.None => assert false,
+    }
+}
+
+test "formatting stays consistent with format_source on shared fixtures" {
+    let fixtures = [
+        "fn f(){1}",
+        "fn a(){1}\n\nfn b(){2}\n",
+        "// café\nfn b(){2}\n",
+    ]
+    for src in fixtures {
+        match formatting_edits(src, PositionEncoding.Utf16, FormattingOptions {}) {
+            Option.Some(edits) => {
+                assert edits.len() == 1u64
+                match blood.print.format.format_source(src) {
+                    blood.print.format.FormatOutcome.Formatted { text } =>
+                        assert edits[0].new_text == text,
+                    _ => assert false,
+                }
+            },
+            Option.None => assert false,
+        }
+    }
+}

@@ -353,6 +353,8 @@ test "lsp protocol: InitializeResult and recursive DocumentSymbol round-trip wit
     assert wire.contains("\"documentSymbolProvider\":true")
     assert wire.contains("\"workspaceSymbolProvider\":true")
     assert wire.contains("\"foldingRangeProvider\":true")
+    assert wire.contains("\"documentFormattingProvider\":true")
+    assert wire.contains("\"documentRangeFormattingProvider\":true")
     assert wire.contains("\"serverInfo\":{\"name\":\"blood\",\"version\":\"0.0.5\"}")
     let init_back: InitializeResult = std.json.decode<InitializeResult>(wire)?
     assert init_back == init_res
@@ -526,6 +528,80 @@ test "lsp server: reports parse, invalid-request, and method-not-found errors an
     assert saved.len() == 1u64 && saved[0u64].contains("\"saved err\"")
     let closed: Vec<str> = lsp_test_step(mut s, mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///workspace/b.blood\"}}}")
     assert closed.len() == 1u64 && closed[0u64].contains("\"diagnostics\":[]")
+}
+
+test "lsp server: document and range formatting requests return edits, nulls, and invalid params" {
+    let s: Server = Server.new("0.0.5")
+    let host: RecordingHost = lsp_test_host()
+    let uri: str = "file:///workspace/fmt.blood"
+    let bad_uri: str = "file:///workspace/broken.blood"
+    let missing_uri: str = "file:///workspace/missing.blood"
+
+    let _ = lsp_test_step(mut s, mut host, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+    let _ = lsp_test_step(mut s, mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\",\"languageId\":\"blood\",\"version\":1,\"text\":\"fn f(){1}\"}}}")
+    let _ = lsp_test_step(mut s, mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"${bad_uri}\",\"languageId\":\"blood\",\"version\":1,\"text\":\"fn f( {\"}}}")
+
+    // Document formatting returns one full-document edit.
+    let fmt_replies: Vec<str> = lsp_test_step(mut s, mut host, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}")
+    assert fmt_replies.len() == 1u64
+    assert fmt_replies[0u64].contains("\"newText\"")
+    assert fmt_replies[0u64].contains("fn f() {")
+    let fmt_resp: RpcResponse = std.json.decode<RpcResponse>(fmt_replies[0u64])?
+    assert fmt_resp.error is Option.None
+    let fmt_edits: Vec<TextEdit> = std.json.decode<Vec<TextEdit>>(fmt_resp.result)?
+    assert fmt_edits.len() == 1u64
+    assert fmt_edits[0u64].new_text == "fn f() {\n    1\n}\n"
+    assert fmt_edits[0u64].range == lsp_test_range(0u32, 0u32, 0u32, 9u32)
+
+    // Syntax-error buffer refuses formatting -> null result.
+    let bad_replies: Vec<str> = lsp_test_step(mut s, mut host, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"${bad_uri}\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}")
+    assert bad_replies.len() == 1u64
+    let bad_resp: RpcResponse = std.json.decode<RpcResponse>(bad_replies[0u64])?
+    assert bad_resp.error is Option.None && bad_resp.result == "null"
+
+    // Range formatting returns an edit for the selected declaration.
+    let range_replies: Vec<str> = lsp_test_step(mut s, mut host, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/rangeFormatting\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\"},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":9}},\"options\":{\"tabSize\":2,\"insertSpaces\":false}}}")
+    assert range_replies.len() == 1u64
+    let range_resp: RpcResponse = std.json.decode<RpcResponse>(range_replies[0u64])?
+    assert range_resp.error is Option.None
+    let range_edits: Vec<TextEdit> = std.json.decode<Vec<TextEdit>>(range_resp.result)?
+    assert range_edits.len() == 1u64
+    assert range_edits[0u64].new_text == "fn f() {\n    1\n}"
+    assert range_edits[0u64].range == lsp_test_range(0u32, 0u32, 0u32, 9u32)
+
+    // Unknown formatting option keys are accepted and ignored.
+    let extra_replies: Vec<str> = lsp_test_step(mut s, mut host, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\"},\"options\":{\"tabSize\":2,\"insertSpaces\":false,\"trimTrailingWhitespace\":true,\"insertFinalNewline\":true}}}")
+    assert extra_replies.len() == 1u64
+    let extra_resp: RpcResponse = std.json.decode<RpcResponse>(extra_replies[0u64])?
+    assert extra_resp.error is Option.None
+    let extra_edits: Vec<TextEdit> = std.json.decode<Vec<TextEdit>>(extra_resp.result)?
+    assert extra_edits.len() == 1u64
+    assert extra_edits[0u64].new_text == "fn f() {\n    1\n}\n"
+
+    // Unopened documents return null for both formatting requests.
+    let miss_fmt: Vec<str> = lsp_test_step(mut s, mut host, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"${missing_uri}\"},\"options\":{}}}")
+    assert miss_fmt.len() == 1u64
+    let miss_fmt_resp: RpcResponse = std.json.decode<RpcResponse>(miss_fmt[0u64])?
+    assert miss_fmt_resp.error is Option.None && miss_fmt_resp.result == "null"
+
+    let miss_range: Vec<str> = lsp_test_step(mut s, mut host, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/rangeFormatting\",\"params\":{\"textDocument\":{\"uri\":\"${missing_uri}\"},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"options\":{}}}")
+    assert miss_range.len() == 1u64
+    let miss_range_resp: RpcResponse = std.json.decode<RpcResponse>(miss_range[0u64])?
+    assert miss_range_resp.error is Option.None && miss_range_resp.result == "null"
+
+    // Invalid formatting params return -32602 InvalidParams.
+    let inv_fmt: Vec<str> = lsp_test_step(mut s, mut host, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/formatting\",\"params\":{}}")
+    assert inv_fmt.len() == 1u64
+    let inv_fmt_resp: RpcResponse = std.json.decode<RpcResponse>(inv_fmt[0u64])?
+    assert inv_fmt_resp.error == Option.Some(RpcError { code: ERR_INVALID_PARAMS, message: "invalid formatting params", data: "" })
+
+    let inv_range: Vec<str> = lsp_test_step(mut s, mut host, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/rangeFormatting\",\"params\":{}}")
+    assert inv_range.len() == 1u64
+    let inv_range_resp: RpcResponse = std.json.decode<RpcResponse>(inv_range[0u64])?
+    match inv_range_resp.error {
+        Option.Some(err) => assert err.code == ERR_INVALID_PARAMS,
+        Option.None => assert false,
+    }
 }
 
 test "lsp server: exit without shutdown returns 1 and run_stdio frames stdout" {

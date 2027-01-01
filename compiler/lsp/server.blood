@@ -126,6 +126,8 @@ pub fn default_capabilities(enc: PositionEncoding) -> ServerCapabilities {
         document_symbol_provider: true,
         workspace_symbol_provider: true,
         folding_range_provider: true,
+        document_formatting_provider: true,
+        document_range_formatting_provider: true,
     }
 }
 
@@ -361,6 +363,26 @@ priv fn handle_request(mut s: Server, move id: RpcId, method: str, params_json: 
             return send_event(encode_rpc_response(rpc_ok(id, "[]")))
         let ranges = compute_folding_ranges(text)
         return send_event(encode_rpc_response(rpc_ok(id, std.json.encode(ranges))))
+    }
+    if method == "textDocument/formatting" {
+        let params = std.json.decode<DocumentFormattingParams>(params_json) ??
+            return single_err_reply(id, ERR_INVALID_PARAMS, "invalid formatting params")
+        let text = s.docs.get_text_cloned(params.text_document.uri) ??
+            return send_event(encode_rpc_response(rpc_ok_null(id)))
+        match formatting_edits(text, s.encoding, params.options) {
+            Option.None => return send_event(encode_rpc_response(rpc_ok_null(id))),
+            Option.Some(edits) => return send_event(encode_rpc_response(rpc_ok(id, std.json.encode<Vec<TextEdit>>(edits)))),
+        }
+    }
+    if method == "textDocument/rangeFormatting" {
+        let params = std.json.decode<DocumentRangeFormattingParams>(params_json) ??
+            return single_err_reply(id, ERR_INVALID_PARAMS, "invalid rangeFormatting params")
+        let text = s.docs.get_text_cloned(params.text_document.uri) ??
+            return send_event(encode_rpc_response(rpc_ok_null(id)))
+        match range_formatting_edits(text, params.range, s.encoding, params.options) {
+            Option.None => return send_event(encode_rpc_response(rpc_ok_null(id))),
+            Option.Some(edits) => return send_event(encode_rpc_response(rpc_ok(id, std.json.encode<Vec<TextEdit>>(edits)))),
+        }
     }
     if method == "workspace/symbol" {
         let body: str = if params_json == "" { "{}" } else { params_json.clone() }
