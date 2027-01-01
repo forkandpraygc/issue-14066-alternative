@@ -373,3 +373,13 @@ test "fmt CLI --check exit 1 is a non-error while other failures are errors" {
     assert !cli_exit_is_non_error(Command.Fmt { paths: [], check: true, apply: .DryRun }, 2u8)
     assert cli_exit_is_non_error(Command.Fmt { paths: [], check: true, apply: .DryRun }, 0u8)
 }
+
+test "fmt recognizes manifest names under either path separator" {
+    assert fmt_is_manifest_name("package.blood")
+    assert fmt_is_manifest_name("workspace.blood")
+    assert fmt_is_manifest_name("src/package.blood")
+    assert fmt_is_manifest_name("src\\workspace.blood")
+    assert fmt_is_manifest_name("C:\\ws\\package.blood")
+    assert !fmt_is_manifest_name("src\\my_package.blood")
+    assert !fmt_is_manifest_name("package.blood.bak")
+}

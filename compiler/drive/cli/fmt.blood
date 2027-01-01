@@ -51,13 +51,13 @@ priv fn fmt_join_disk(root: str, rel: str) -> str {
     "$root/$rel"
 }
 
-/// The filesystem kind of `path`, following symlinks, or `None` when it does not exist or cannot
-/// be stat'ed.
 priv fn fmt_is_manifest_name(path: str) -> bool {
-    path == "package.blood" || path.ends_with("/package.blood")
-        || path == "workspace.blood" || path.ends_with("/workspace.blood")
+    path == "package.blood" || path.ends_with("/package.blood") || path.ends_with("\\package.blood")
+        || path == "workspace.blood" || path.ends_with("/workspace.blood") || path.ends_with("\\workspace.blood")
 }
 
+/// The filesystem kind of `path`, following symlinks, or `None` when it does not exist or cannot
+/// be stat'ed.
 priv fn fmt_path_kind(path: str) -> Option<std.sys.FileKind> needs { std.os.Libc } {
     provide { std.sys.SystemFs } {
         let got: Option<std.sys.FileKind> = try {
