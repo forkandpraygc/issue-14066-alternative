@@ -1,0 +1,134 @@
+/// Whole-tree formatter invariants: every judged source file (manifests such as `package.blood`
+/// and `workspace.blood` are omitted by `parse_repo_files`, just as the parser judge omits them,
+/// because the formatter targets source modules) formats without refusal, verifies its tokens and
+/// surface, and is idempotent. Read-only: it never writes to the repository.
+namespace blood.print.format;
+
+priv const FORMAT_CORPUS_SHARDS: u64 = 4
+
+/// One corpus file the formatter refused or that broke a corpus invariant: its path below the
+/// repo root and the reason.
+priv struct FormatCorpusMiss {
+    priv path: str,
+    priv msg: str,
+}
+
+/// One shard's corpus run: how many `.blood` files went through `format_source`, and every miss.
+priv struct FormatCorpusRun {
+    priv files: u64,
+    priv misses: Vec<FormatCorpusMiss>,
+}
+
+/// A refusal's own words for a corpus miss line.
+priv fn format_corpus_reason(reason: FormatRefusal) -> str {
+    match reason {
+        .LexError { at } => "lex error at $at",
+        .ParseError { at } => "parse error at $at",
+        .TokensChanged => "tokens changed",
+        .SyntaxChanged => "syntax changed",
+        .NotIdempotent => "not idempotent",
+        .InvalidRange => "invalid range",
+    }
+}
+
+/// The file `bytes` holds as text; `None` when it is not UTF-8.
+priv fn format_corpus_text(bytes: std.bytes.Bytes) -> Option<str> {
+    try { Option<str>.Some { value: (bytes).to_str()? } } catch { std.Malformed { .. } => Option<str>.None }
+}
+
+/// Formats one file's text and checks every corpus invariant: no refusal, verified tokens and
+/// surface for a formatted candidate, and idempotence (`format_source(out)` is `Unchanged`).
+priv fn format_corpus_one(rel: str, text: str) -> Option<FormatCorpusMiss> {
+    match format_source(text) {
+        .Unchanged => Option<FormatCorpusMiss>.None,
+        .Refused { reason } => Option<FormatCorpusMiss>.Some {
+            value: FormatCorpusMiss { path: rel.clone(), msg: "refused: ${format_corpus_reason(reason)}" },
+        },
+        .Formatted { text: out } => {
+            match verify_candidate(text, out) {
+                Option.Some(reason) => return Option<FormatCorpusMiss>.Some {
+                    value: FormatCorpusMiss { path: rel.clone(), msg: "verify refused: ${format_corpus_reason(reason)}" },
+                },
+                Option.None => (),
+            }
+            match format_source(out) {
+                .Unchanged => Option<FormatCorpusMiss>.None,
+                .Formatted { .. } => Option<FormatCorpusMiss>.Some {
+                    value: FormatCorpusMiss { path: rel.clone(), msg: "not idempotent: second format changed text" },
+                },
+                .Refused { reason } => Option<FormatCorpusMiss>.Some {
+                    value: FormatCorpusMiss { path: rel.clone(), msg: "second format refused: ${format_corpus_reason(reason)}" },
+                },
+            }
+        }
+    }
+}
+
+/// Formats every `shard`th path (0-based, one of `of` shards) from disk: how many files it read
+/// and every invariant miss, so four tests cover the whole repo in equal parts.
+priv fn format_corpus_shard(
+    root: str, paths: Vec<str>, shard: u64, of: u64,
+) -> FormatCorpusRun needs { std.os.Libc } fails { std.os.Errno } {
+    let run = FormatCorpusRun { files: 0, misses: [] }
+    for i: u64 in 0..paths.len() {
+        if i % of != shard { continue }
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        std.os.read_file(std.path.join(root, paths[i]), mut bytes)?
+        let Option.Some { value: text } = format_corpus_text(bytes) else {
+            run.misses.push(FormatCorpusMiss { path: paths[i].clone(), msg: "not UTF-8" }); continue
+        }
+        run.files += 1
+        if format_corpus_one(paths[i], text) is Option.Some { value: miss } { run.misses.push(miss) }
+    }
+    run
+}
+
+/// One corpus shard with its timing line and one `path: reason` line per miss.
+priv fn format_corpus_judge(shard: u64) -> FormatCorpusRun needs { std.os.Libc, std.sys.Env } fails { std.os.Errno } {
+    let root = blood.parse_repo_root()
+    let paths = blood.parse_repo_files(root)?
+    let started = std.rt.monotonic_ns()
+    let run = format_corpus_shard(root, paths, shard, FORMAT_CORPUS_SHARDS)?
+    let ms = (std.rt.monotonic_ns() - started) / 1000000u64
+    std.os.eprint("format_corpus shard ${shard + 1}/$FORMAT_CORPUS_SHARDS: ${run.files} files in $ms ms\n")?
+    for i: u64 in 0..run.misses.len() {
+        let miss = run.misses[i]
+        std.os.eprint("format_corpus miss: ${miss.path}: ${miss.msg}\n")?
+    }
+    run
+}
+
+test "format_corpus covers the whole tree, apps/ included: at least 1,500 files" {
+    let paths = provide { std.os.Libc, std.sys.SystemEnv } { blood.parse_repo_files(blood.parse_repo_root())? }
+    assert paths.len() >= 1500
+    let apps = for p: str in paths { if std.text.starts_with(p, "apps/") { break true } } else { false }
+    assert apps
+}
+
+@timeout(secs: 300)
+test "format_corpus 1/4: every fourth .blood file under std compiler pkg tools bench apps formats, verifies, and is idempotent" {
+    let run = provide { std.os.Libc, std.sys.SystemEnv } { format_corpus_judge(0)? }
+    assert run.files > 0
+    assert run.misses.len() == 0
+}
+
+@timeout(secs: 300)
+test "format_corpus 2/4: the second quarter formats, verifies, and is idempotent" {
+    let run = provide { std.os.Libc, std.sys.SystemEnv } { format_corpus_judge(1)? }
+    assert run.files > 0
+    assert run.misses.len() == 0
+}
+
+@timeout(secs: 300)
+test "format_corpus 3/4: the third quarter formats, verifies, and is idempotent" {
+    let run = provide { std.os.Libc, std.sys.SystemEnv } { format_corpus_judge(2)? }
+    assert run.files > 0
+    assert run.misses.len() == 0
+}
+
+@timeout(secs: 300)
+test "format_corpus 4/4: the last quarter formats, verifies, and is idempotent" {
+    let run = provide { std.os.Libc, std.sys.SystemEnv } { format_corpus_judge(3)? }
+    assert run.files > 0
+    assert run.misses.len() == 0
+}

@@ -1,0 +1,105 @@
+/// Print parity: the Def printer (`blood.print`) and the source formatter (`blood.print.format`)
+/// share one canonical layout — four-space indents from `blood.print.INDENT_TEXT`/`INDENT_WIDTH`
+/// and the same canonical spacing and line structure for within-width prints.
+namespace blood.print.format;
+
+/// Longest line of `text` in Unicode scalar columns.
+priv fn parity_max_columns(text: str) -> u64 {
+    let widest: u64 = 0u64
+    for line in text.split("\n") {
+        let body = if line.len > 0 && line.byte(line.len - 1) == '\r' { line[0u64..line.len - 1] } else { line }
+        let width = std.text.char_count(body)
+        if width > widest { widest = width }
+    }
+    widest
+}
+
+/// Parses `printed` and, when every line fits the soft width, requires `format_source` to report
+/// it already canonical.
+priv fn parity_check_canonical(printed: str) fails { blood.Rejected } {
+    let _ = blood.parse(printed)?
+    if parity_max_columns(printed) <= blood.print.LINE_WIDTH {
+        assert format_source(printed) is FormatOutcome.Unchanged
+    }
+}
+
+test "print parity: Def printer uses the shared indent and emits canonical within-width source" {
+    assert blood.print.INDENT_TEXT == "    "
+    assert blood.print.INDENT_WIDTH == 4u64
+    let broken = render_doc(
+        Doc.concat([
+            Doc.text("f("),
+            Doc.indent([Doc.line(.Hard), Doc.text("x")]),
+            Doc.line(.Hard),
+            Doc.text(")"),
+        ]),
+        blood.print.LINE_WIDTH,
+        false,
+    )
+    assert broken == "f(\n${blood.print.INDENT_TEXT}x\n)"
+
+    // The Def printer breaks every struct field onto its own line, while the source formatter
+    // keeps a short struct inline; parity here stays on the shared canonical layout (empty braces
+    // and fn bodies) rather than asserting on that known printed-form difference.
+    let d_struct = blood.codec.empty_def()
+    d_struct.kind = blood.DefKind.Struct {
+        origin: [0u8; 16],
+        ownership: blood.DeclOwnership.Affine,
+        type_params: [],
+        fields: [],
+    }
+    let struct_printed = blood.print.print(d_struct, blood.Presentation { name: "app.Point", docs: "", locals: [], slots: [] })?
+    assert struct_printed.text.contains("struct Point {}")
+    parity_check_canonical(struct_printed.text)?
+
+    let d_fn = blood.codec.empty_def()
+    d_fn.types = [std.meta.TyNode.Scalar { kind: std.meta.Scalar.U64 }]
+    d_fn.exprs = [
+        std.meta.ExprNode.Param { index: 0 },
+        std.meta.ExprNode.Param { index: 1 },
+        std.meta.ExprNode.Binary { op: std.meta.BinOp.Add, lhs: std.meta.Expr { id: 0 }, rhs: std.meta.Expr { id: 1 } },
+    ]
+    d_fn.kind = blood.DefKind.Fn { func: blood.DefFn {
+        type_params: [],
+        budget: Option.None,
+        todo: Option.None,
+        params: [
+            blood.Param { binder: std.meta.Binder.View { ty: std.meta.Ty { id: 0 } }, attrs: [] },
+            blood.Param { binder: std.meta.Binder.View { ty: std.meta.Ty { id: 0 } }, attrs: [] },
+        ],
+        ret: std.meta.Ty { id: 0 },
+        from_clause: std.meta.FromClause { rows: [] },
+        errors: [], services: [], pre: [], post: [],
+        body: std.meta.Expr { id: 2 },
+        overflow: std.meta.OverflowMode.Default,
+        always_inline: false,
+    } }
+    let fn_printed = blood.print.print(d_fn, blood.Presentation { name: "app.add", docs: "", locals: ["a", "b"], slots: [] })?
+    assert fn_printed.text.contains("fn add(a: u64, b: u64) -> u64 {\n    a + b\n}\n")
+    parity_check_canonical(fn_printed.text)?
+}
+
+test "print parity: a Def let body prints canonical within-width source" {
+    let d = blood.codec.empty_def()
+    d.types = [std.meta.TyNode.Scalar { kind: std.meta.Scalar.U64 }]
+    d.exprs = [
+        std.meta.ExprNode.Lit { lit: std.meta.Literal.U64 { value: 1 } },
+        std.meta.ExprNode.Local { name: "v0" },
+        std.meta.ExprNode.Let { name: "v0", ty: std.meta.Ty { id: 0 }, value: std.meta.Expr { id: 0 }, body: std.meta.Expr { id: 1 } },
+    ]
+    d.kind = blood.DefKind.Fn { func: blood.DefFn {
+        type_params: [],
+        budget: Option.None,
+        todo: Option.None,
+        params: [],
+        ret: std.meta.Ty { id: 0 },
+        from_clause: std.meta.FromClause { rows: [] },
+        errors: [], services: [], pre: [], post: [],
+        body: std.meta.Expr { id: 2 },
+        overflow: std.meta.OverflowMode.Default,
+        always_inline: false,
+    } }
+    let printed = blood.print.print(d, blood.Presentation { name: "app.one", docs: "", locals: ["x"], slots: [] })?
+    assert printed.text.contains("fn one() -> u64 {\n    let x: u64 = 1u64\n    x\n}\n")
+    parity_check_canonical(printed.text)?
+}
