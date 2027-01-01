@@ -10,7 +10,15 @@ priv fn fmt_put(root: str, rel: str, text: str) needs { std.sys.Fs } {
 
 priv fn fmt_read(root: str, rel: str) -> str needs { std.sys.Fs } {
     let raw = std.sys.Fs.read("$root/$rel") ?? []
-    try { std.bytes.to_str(raw.view_of())?.clone() } catch { std.Malformed { .. } => "" }
+    let text = try {
+        Option<str>.Some { value: std.bytes.to_str(raw.view_of())? }
+    } catch {
+        std.Malformed { .. } => Option<str>.None
+    }
+    match text {
+        Option.Some { value } => value,
+        Option.None => "",
+    }
 }
 
 priv fn fmt_run(
@@ -327,7 +335,7 @@ test "fmt CLI reports unreadable directories as errors" {
             let thaw = std.sys.Command { args: ["0755", locked.clone()], ..std.sys.command("chmod") }
             let _ = (try { provide { std.sys.SystemProcess } { std.sys.Process.run_status(thaw)? } }).ok()
         }
-        let readable = try { let _ = std.os.list_dir(locked.clone())?; true } catch { std.os.Errno { .. } => false }
+        let readable = try { let _ = std.os.list_dir(locked)?; true } catch { std.os.Errno { .. } => false }
         if readable { return }
         let disk = blood.drive_core.system_disk()
         let nested = fmt_run(mut disk, .Compact, FmtOptions {
