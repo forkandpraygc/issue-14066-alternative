@@ -1,4 +1,6 @@
 /// Async-signal-safe ELF/Mach-O symbolization and `@__blood_unwind_write` IR emission.
+/// Library builds install no signal handler, so their synchronous trap path resolves the
+/// Mach-O header with `dladdr` instead of a header symbol that a host image could collide with.
 /// Shared layout/buffer helpers and `CrashImage` live in `llvm_crash_unwind.blood`.
 namespace compiler;
 
@@ -6,7 +8,7 @@ namespace compiler;
 /// **before** the frame-pointer walk dereferences a single `*fp`: the handler installs
 /// `SA_RESETHAND`, so a corrupt or unmapped FP faults fatally, and a header still buffered would
 /// never reach stderr. Frames print after the walk, so a walk that survives names every frame.
-priv fn push_sym_allocas(mut out: str, is_darwin: bool) {
+priv fn push_sym_allocas(mut out: str, is_darwin: bool, image: CrashImage) {
     push_ir_lines(mut out, [
         "  %sym_ok = alloca i1, align 1\n  store i1 false, ptr %sym_ok, align 1",
         "  %sym_tab = alloca ptr, align 8\n  store ptr null, ptr %sym_tab, align 8",
@@ -38,6 +40,9 @@ priv fn push_sym_allocas(mut out: str, is_darwin: bool) {
             "  %sec_ord = alloca i64, align 8\n  store i64 0, ptr %sec_ord, align 8",
             "  %exec_secs = alloca [4 x i64], align 8\n  call void @llvm.memset.p0.i64(ptr align 8 %exec_secs, i8 0, i64 32, i1 false)",
         ])
+        if image is CrashImage.Library {
+            out.push("  %dli = alloca [4 x ptr], align 8\n")
+        }
     } else {
         push_ir_lines(mut out, [
             "  %map_addr = alloca i64, align 8\n  store i64 0, ptr %map_addr, align 8",
@@ -311,10 +316,20 @@ priv fn push_sym_init_linux(mut out: str, errno_fn: str) {
 
 priv fn push_sym_init_darwin(mut out: str, image: CrashImage) {
     let header: str = match image {
-        .Local | .Resident => "@__dso_handle"
-        .Executable => {
+        .Executable | .Local | .Resident => "@_mh_execute_header"
+        .Bridged => {
             out.push("  %program_header = load atomic ptr, ptr @__blood_program_header acquire, align 8\n")
             "%program_header"
+        }
+        .Library => {
+            // Library mode installs no signal handler: traps run synchronously, so `dladdr` is
+            // safe here and avoids linker-defined header symbols conflicting with a host image.
+            out.push("  %mo_dl_rc = call i32 @dladdr(ptr @__blood_unwind_write, ptr %dli)\n")
+            out.push("  %mo_dl_ok = icmp ne i32 %mo_dl_rc, 0\n  br i1 %mo_dl_ok, label %mo_dl_got, label %bt_hdr\n")
+            out.push("mo_dl_got:\n  %mo_dl_fbp = getelementptr inbounds i8, ptr %dli, i64 8\n")
+            out.push("  %mo_dl_base = load ptr, ptr %mo_dl_fbp, align 8\n  %mo_dl_nz = icmp ne ptr %mo_dl_base, null\n")
+            out.push("  br i1 %mo_dl_nz, label %mo_dl_use, label %bt_hdr\nmo_dl_use:\n")
+            "%mo_dl_base"
         }
     }
     push_ir_lines(mut out, [
@@ -522,7 +537,7 @@ priv fn push_unwind_writer(mut out: str, link: str, target: LlvmTarget, layout: 
         "entry:\n  %buf = alloca [4096 x i8], align 16\n  %pos = alloca i64, align 8\n  %num_tmp = alloca [24 x i8], align 1",
         "  %pcs = alloca [$CRASH_MAX_FRAMES x i64], align 8\n  %reps = alloca [$CRASH_MAX_FRAMES x i32], align 4\n  %nf = alloca i64, align 8",
     ])
-    push_sym_allocas(mut out, is_darwin)
+    push_sym_allocas(mut out, is_darwin, image)
     push_ir_lines(mut out, [
         "  %entry_ep = call ptr @$errno_fn()\n  %entry_e0 = load i32, ptr %entry_ep, align 4",
         "  store i64 0, ptr %pos, align 8\n  store i64 0, ptr %nf, align 8",

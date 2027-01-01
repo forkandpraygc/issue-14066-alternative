@@ -279,7 +279,19 @@ pub fn check_unit_shared_syms(mut seen: Map<str, str>, unit: str, rows: Vec<Unit
 }
 
 /// A loaded generation imports the host's runtime and must never define a second copy.
-pub fn unit_rt_ir(rt: RtInput) -> str fails { BodyGap } { write_unit_runtime(rt, .Local)? }
+pub fn unit_rt_ir(rt: RtInput) -> str fails { BodyGap } {
+    let target = rt_input_target(rt)?
+    let image: CrashImage = if target_is_darwin(target) {
+        match rt.mode {
+            RtMode.Program | RtMode.HostExport => CrashImage.Executable
+            RtMode.Library => CrashImage.Library
+            RtMode.Shared | RtMode.Resident => CrashImage.Local
+        }
+    } else {
+        CrashImage.Local
+    }
+    write_unit_runtime(rt, image)?
+}
 
 /// A development dylib owns Program state and traps, but its own Mach header
 /// does not describe the faulting instructions. Do not switch to HostExport
@@ -289,7 +301,7 @@ pub fn dev_program_rt_ir(rt: RtInput) -> str fails { BodyGap } {
     if !(rt.mode is .Program && target is .Aarch64MacOs || rt.mode is .Resident && target is .X86_64Linux) {
         fail BodyGap { reason: "unsupported development Program target" }
     }
-    let image: CrashImage = if target is .X86_64Linux { .Resident } else { .Executable }
+    let image: CrashImage = if target is .X86_64Linux { .Resident } else { .Bridged }
     let out = write_unit_runtime(rt, image)?
     push_dev_check(mut out, target)
     out
@@ -424,7 +436,19 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
         )
         if target_is_darwin(target) {
             push_c_decls(mut decls, ["_NSGetEnviron", "mmap"], target)
-            decls.push(external_global_row("@__dso_handle", "@__dso_handle = external hidden constant i8"))
+            // Never reference `@__dso_handle` here: a linked dylib that also exports
+            // `___dso_handle` makes ld-prime reject the hidden adrp fixup.
+            match image {
+                CrashImage.Executable | CrashImage.Local | CrashImage.Resident => {
+                    decls.push(external_global_row("@_mh_execute_header", "@_mh_execute_header = external hidden constant i8"))
+                }
+                CrashImage.Library => {
+                    decls.push(c_decl("dladdr", "declare i32 @dladdr(ptr, ptr) nounwind"))
+                }
+                CrashImage.Bridged => {
+                    decls.push(external_global_row("@_mh_dylib_header", "@_mh_dylib_header = external hidden constant i8"))
+                }
+            }
         } else {
             push_c_decls(
                 mut decls, ["open", "fstat", "mmap", "munmap", "close", "getauxval"], target,
@@ -438,10 +462,10 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
     sort_and_dedup(mut decls)?
     push_rows_text(mut out, decls)
     out.push("\n")
-    if image is CrashImage.Executable {
-        // A crash during initializers can still walk the provider itself.
+    if image is CrashImage.Bridged {
+        // A crash during initializers can still walk the provider itself (a dylib).
         // The entry bridge installs the executable before any user call.
-        out.push("@__blood_program_header = hidden global ptr @__dso_handle, align 8\n")
+        out.push("@__blood_program_header = hidden global ptr @_mh_dylib_header, align 8\n")
     }
     // Every runtime definition and global takes the mode's linkage word as its writer writes it;
     // only strings no unit names stay `private`.

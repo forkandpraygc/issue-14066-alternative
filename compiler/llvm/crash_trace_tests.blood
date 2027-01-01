@@ -169,6 +169,76 @@ test "unit_rt_ir emits async-signal-safe crash unwinder for Linux and macOS and 
     assert lib_init.contains("ret void") && !lib_init.contains(owned_store)
 }
 
+test "Mach-O runtime headers never reference ___dso_handle and library mode resolves its image with dladdr" {
+    let prog = unit_rt_ir(RtInput { target: "aarch64-apple-darwin", arena_capacity_bytes: 65536, unchecked_bounds: false })?
+    assert !prog.contains("dso_handle")
+    assert prog.contains("@_mh_execute_header = external hidden constant i8")
+    assert prog.contains("ptrtoint ptr @_mh_execute_header to i64")
+    assert !prog.contains("@dladdr")
+
+    let lib = unit_rt_ir(RtInput { target: "aarch64-apple-darwin", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
+    assert !lib.contains("dso_handle")
+    assert !lib.contains("_mh_execute_header")
+    assert lib.contains("declare i32 @dladdr(ptr, ptr) nounwind")
+    let writer = extract_ir_fn(lib, "define private void @__blood_unwind_write_body(")
+    assert writer.contains("call i32 @dladdr(ptr @__blood_unwind_write, ptr %dli)")
+    assert writer.contains("%mo_dl_base = load ptr, ptr %mo_dl_fbp, align 8")
+
+    let dev = dev_program_rt_ir(RtInput {
+        target: "aarch64-apple-darwin",
+        arena_capacity_bytes: 65536,
+        unchecked_bounds: false,
+        mode: RtMode.Program,
+    })?
+    assert !dev.contains("dso_handle")
+    assert dev.contains("@_mh_dylib_header = external hidden constant i8")
+    assert dev.contains("@__blood_program_header = hidden global ptr @_mh_dylib_header, align 8")
+}
+
+test "Mach-O runtime links against a dylib exporting ___dso_handle and still symbolizes traps" {
+    if !(std.os.macos() && (std.os.host_cpu() is std.os.CpuArch.Aarch64)) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let td = std.r#test.TempDir.with_prefix("blood-macho-dso")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+        let bad_c = "__asm__(\".globl ___dso_handle\\n.section __DATA,__data\\n___dso_handle:\\n.quad 0\\n\");\nint bad_func(void) { return 0; }\n"
+        shard_test_write("$dir/bad.c", bad_c)?
+        let drv: str = "declare hidden void @__blood_trap_bounds(ptr, i64, i64) cold noreturn noinline nounwind\n"
+        drv.push("@.blame_dso = private unnamed_addr constant [7 x i8] c\"d.tiny\\00\", align 1\n")
+        drv.push("@.site_dso = private unnamed_addr constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @.blame_dso to i64), i64 ptrtoint (ptr @.site_dso to i64)) to i32), i32 7 }, align 4\n")
+        drv.push("define hidden i64 @dso_leaf(i64 %x) noinline #0 {\nentry:\n  call void @__blood_trap_bounds(ptr @.site_dso, i64 %x, i64 1) #1\n  unreachable\n}\n")
+        drv.push("define i64 @dso_entry(i64 %x) noinline #0 {\nentry:\n  %v = notail call i64 @dso_leaf(i64 %x)\n  %r = add i64 %v, 1\n  ret i64 %r\n}\n")
+        drv.push("define i32 @main(i32 %argc, ptr %argv) noinline #0 {\nentry:\n  %a = sext i32 %argc to i64\n  %r = notail call i64 @dso_entry(i64 %a)\n  %t = trunc i64 %r to i32\n  ret i32 %t\n}\n")
+        drv.push(UNIT_ATTRS)
+        shard_test_write("$dir/drv.ll", drv)?
+        shard_test_write("$dir/rt_prog.ll", unit_rt_ir(RtInput { target: "aarch64-apple-darwin", arena_capacity_bytes: 65536, unchecked_bounds: false })?)?
+        shard_test_write("$dir/rt_lib.ll", unit_rt_ir(RtInput { target: "aarch64-apple-darwin", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?)?
+        let plug: str = "declare hidden void @__blood_trap_bounds(ptr, i64, i64) cold noreturn noinline nounwind\n"
+        plug.push("@.blame_l = private unnamed_addr constant [7 x i8] c\"l.tiny\\00\", align 1\n")
+        plug.push("@.site_l = private unnamed_addr constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @.blame_l to i64), i64 ptrtoint (ptr @.site_l to i64)) to i32), i32 8 }, align 4\n")
+        plug.push("define hidden i64 @lib_leaf(i64 %x) noinline #0 {\nentry:\n  call void @__blood_trap_bounds(ptr @.site_l, i64 %x, i64 1) #1\n  unreachable\n}\n")
+        plug.push("define i64 @lib_entry(i64 %x) noinline #0 {\nentry:\n  %v = notail call i64 @lib_leaf(i64 %x)\n  %r = add i64 %v, 1\n  ret i64 %r\n}\n")
+        plug.push("define i32 @main(i32 %argc, ptr %argv) noinline #0 {\nentry:\n  %a = sext i32 %argc to i64\n  %r = notail call i64 @lib_entry(i64 %a)\n  %t = trunc i64 %r to i32\n  ret i32 %t\n}\n")
+        plug.push(UNIT_ATTRS)
+        shard_test_write("$dir/plug.ll", plug)?
+        let build = crash_test_run(
+            "set -eu; cd \"$$1\"; \"$cc\" -dynamiclib -Wl,-install_name,@loader_path/libbad.dylib -o libbad.dylib bad.c; \"$cc\" -Wno-override-module -O2 -c rt_prog.ll -o rt_prog.o; \"$cc\" -Wno-override-module -O2 -c drv.ll -o drv.o; \"$cc\" -Wno-override-module -O2 rt_prog.o drv.o -L\"$$PWD\" -lbad -o prog_bin; \"$cc\" -Wno-override-module -O2 -c rt_lib.ll -o rt_lib.o; \"$cc\" -Wno-override-module -O2 -c plug.ll -o plug.o; \"$cc\" -Wno-override-module -O2 rt_lib.o plug.o -L\"$$PWD\" -lbad -o lib_bin",
+            dir,
+        )?
+        assert build.status is std.sys.Exit.Code { code: 0 }
+        let prog = crash_test_run("\"$$1/prog_bin\"", dir)?
+        assert prog.status is std.sys.Exit.Code { code: 101 }
+        assert prog.stderr.contains("blood trap: bounds_check in d.tiny (expr 7)")
+        assert prog.stderr.contains("backtrace:\n  #0 dso_leaf (0x") && prog.stderr.contains("  #1 dso_entry (0x")
+        let lib = crash_test_run("\"$$1/lib_bin\"", dir)?
+        assert lib.status is std.sys.Exit.Code { code: 101 }
+        assert lib.stderr.contains("blood trap: bounds_check in l.tiny (expr 8)")
+        assert lib.stderr.contains("backtrace:\n  #0 lib_leaf (0x") && lib.stderr.contains("  #1 lib_entry (0x")
+    }
+}
+
 test "WebAssembly crash stubs omit host secure-execution probes" {
     for target in ["wasm32-unknown-unknown", "wasm32-wasip1"] {
         let ir = unit_rt_ir(RtInput { target: target.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false })?

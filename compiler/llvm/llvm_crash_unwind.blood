@@ -532,10 +532,23 @@ priv fn push_unwind_collect(mut out: str, layout: CrashTargetLayout) {
     ])
 }
 
-/// The symbol reader must never call dyld from a signal handler. A separate
-/// Program runtime reads the slid header published once by LC_MAIN instead.
+/// Where the Mach-O symbol reader gets its image header. Signal-handler paths
+/// read a linker-defined header symbol or a header published before user code;
+/// library trap paths (no signal handler is installed) resolve it with `dladdr`
+/// because a static archive's final image kind is unknown at compile time.
 @derive(Copy)
-pub enum CrashImage { Local, Executable, Resident }
+pub enum CrashImage {
+    /// Non-Mach-O runtime (Linux/Windows) or direct-call test image.
+    Local
+    /// Standalone executable: the linker defines `_mh_execute_header`.
+    Executable
+    /// Library/static archive: resolve the image header with `dladdr` at trap time.
+    Library
+    /// Linux x64 forked-child resident provider.
+    Resident
+    /// Darwin development provider: the startup bridge publishes the executable header.
+    Bridged
+}
 
 /// The fatal-signal handler. Every step is async-signal-safe: a second fault while handling one
 /// (re-entry) `_exit`s at once with 128 + the signal; the first writes its backtrace before
