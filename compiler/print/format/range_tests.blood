@@ -1,0 +1,176 @@
+namespace blood.print.format;
+
+priv fn apply_range(src: str, lo: u64, hi: u64) -> str {
+    match format_range(src, lo, hi) {
+        .Unchanged => src.clone(),
+        .Formatted { lo: new_lo, hi: new_hi, text } => {
+            let out = ""
+            out.push(src[0..new_lo])
+            out.push(text)
+            out.push(src[new_hi..src.len()])
+            out
+        }
+        .Refused { reason } => { let _ = reason; assert false; "" }
+    }
+}
+
+priv fn at(src: str, needle: str) -> u64 {
+    try { std.text.find(src, needle)? } catch { std.NotFound => 0u64 }
+}
+
+test "range format selects the complete top-level declarations intersecting the range" {
+    let src = "fn a(){1}\n\nfn b(){2}\n\n/// docs\n@attr\nfn c(){3}\n"
+    let b_lo = at(src, "fn b")
+    let b_sel_lo = b_lo + 7u64
+    let b_sel_hi = b_lo + 8u64
+    match format_range(src, b_sel_lo, b_sel_hi) {
+        .Formatted { lo, hi, text } => {
+            assert lo == b_lo
+            assert hi == b_lo + 9u64
+            assert text == "fn b() {\n    2\n}"
+        }
+        _ => assert false,
+    }
+    assert apply_range(src, b_sel_lo, b_sel_hi)
+        == "fn a(){1}\n\nfn b() {\n    2\n}\n\n/// docs\n@attr\nfn c(){3}\n"
+
+    let doc_lo = at(src, "/// docs")
+    let c_lo = at(src, "fn c")
+    let c_sel_lo = c_lo + 7u64
+    let c_sel_hi = c_lo + 8u64
+    match format_range(src, c_sel_lo, c_sel_hi) {
+        .Formatted { lo, hi, text } => {
+            assert lo == doc_lo
+            assert hi == c_lo + 9u64
+            assert text == "/// docs\n@attr\nfn c() {\n    3\n}"
+        }
+        _ => assert false,
+    }
+    assert apply_range(src, c_sel_lo, c_sel_hi)
+        == "fn a(){1}\n\nfn b(){2}\n\n/// docs\n@attr\nfn c() {\n    3\n}\n"
+
+    // Parts of a and b: both declarations plus the blank line between them are canonicalized.
+    match format_range(src, 7u64, 16u64) {
+        .Formatted { lo, hi, text } => {
+            assert lo == 0u64
+            assert hi == b_lo + 9u64
+            assert text == "fn a() {\n    1\n}\n\nfn b() {\n    2\n}"
+        }
+        _ => assert false,
+    }
+    assert apply_range(src, 7u64, 16u64)
+        == "fn a() {\n    1\n}\n\nfn b() {\n    2\n}\n\n/// docs\n@attr\nfn c(){3}\n"
+
+    // Whitespace or a standalone comment between declarations selects nothing.
+    assert format_range(src, 9u64, 11u64) is RangeFormatOutcome.Unchanged
+    let commented = "fn a(){1}\n// note\nfn b(){2}\n"
+    let note_lo = at(commented, "// note")
+    assert format_range(commented, note_lo + 3u64, note_lo + 5u64) is RangeFormatOutcome.Unchanged
+
+    // A selection inside a nested member expands to its top-level declaration.
+    let record = "struct P{x:u64}\n"
+    let x_lo = at(record, "x")
+    match format_range(record, x_lo, x_lo + 1u64) {
+        .Formatted { lo, hi, text } => {
+            assert lo == 0u64
+            assert hi == record.len - 1u64
+            assert text == "struct P { x: u64 }"
+        }
+        _ => assert false,
+    }
+}
+
+test "range format verifies the whole buffer and reports refusals" {
+    let broken = "fn a(){1}\nfn b( {\n"
+    match format_range(broken, 3u64, 5u64) {
+        .Refused { reason: FormatRefusal.ParseError { .. } } => (),
+        _ => assert false,
+    }
+    let src = "fn a(){1}\n"
+    match format_range(src, 5u64, 3u64) {
+        .Refused { reason: FormatRefusal.InvalidRange } => (),
+        _ => assert false,
+    }
+    match format_range(src, 0u64, src.len + 1u64) {
+        .Refused { reason: FormatRefusal.InvalidRange } => (),
+        _ => assert false,
+    }
+    assert format_range("", 0u64, 0u64) is RangeFormatOutcome.Unchanged
+    let mixed = "fn a() {\n    1\n}\nfn  b(){2}\n"
+    assert format_range(mixed, 3u64, 6u64) is RangeFormatOutcome.Unchanged
+}
+
+test "range format is idempotent and leaves outside bytes byte-identical" {
+    let fixtures = [
+        "fn a(){1}\n\nfn b(){2}\n\n/// docs\n@attr\nfn c(){3}\n",
+        "fn a() {\n    1\n}\nfn  b( x:u64)->u64{x}\n",
+        "fn a(){1}\r\nfn b(){2}\r\n",
+        "// café\nfn b(){2}\n",
+    ]
+    for src in fixtures {
+        let sel_lo = at(src, "b")
+        let sel_hi = sel_lo + 1u64
+        match format_range(src, sel_lo, sel_hi) {
+            .Formatted { lo: old_lo, hi: old_hi, text } => {
+                let out = apply_range(src, sel_lo, sel_hi)
+                assert out[0..old_lo] == src[0..old_lo]
+                assert out[old_lo + text.len..] == src[old_hi..src.len]
+                let want = ""
+                want.push(src[0..old_lo])
+                want.push(text)
+                want.push(src[old_hi..src.len])
+                assert out == want
+                let new_lo = old_lo
+                let new_hi = old_lo + text.len
+                assert apply_range(out, new_lo, new_hi) == out
+                assert format_range(out, new_lo, new_hi) is RangeFormatOutcome.Unchanged
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "range format handles CRLF and non-ASCII text" {
+    let crlf = "fn a(){1}\r\n\r\nfn b(){2}\r\n"
+    let crlf_b = at(crlf, "fn b")
+    match format_range(crlf, crlf_b + 7u64, crlf_b + 8u64) {
+        .Formatted { lo, hi, text } => {
+            assert lo == crlf_b
+            assert hi == crlf_b + 9u64
+            assert text == "fn b() {\r\n    2\r\n}"
+            assert apply_range(crlf, crlf_b + 7u64, crlf_b + 8u64)
+                == "fn a(){1}\r\n\r\nfn b() {\r\n    2\r\n}\r\n"
+        }
+        _ => assert false,
+    }
+
+    let before = "// café\nfn b(){2}\n"
+    let before_b = at(before, "fn b")
+    assert before_b == 9u64
+    match format_range(before, before_b + 7u64, before_b + 8u64) {
+        .Formatted { lo, hi, text } => {
+            assert lo == 9u64
+            assert hi == before_b + 9u64
+            assert text == "fn b() {\n    2\n}"
+            let out = apply_range(before, before_b + 7u64, before_b + 8u64)
+            assert out.starts_with("// café\n")
+            assert out == "// café\nfn b() {\n    2\n}\n"
+        }
+        _ => assert false,
+    }
+
+    let inside = "fn a(){1}\nfn b(){ let s = \"é\"\n s }\n"
+    let inside_b = at(inside, "fn b")
+    match format_range(inside, inside_b + 4u64, inside_b + 5u64) {
+        .Formatted { lo, hi, text } => {
+            assert lo == inside_b
+            assert hi == inside.len - 1u64
+            assert text == "fn b() {\n    let s = \"é\"\n    s\n}"
+            let out = apply_range(inside, inside_b + 4u64, inside_b + 5u64)
+            assert out[0..lo] == inside[0..lo]
+            assert out[lo + text.len..] == inside[hi..inside.len]
+            assert apply_range(out, lo, lo + text.len) == out
+        }
+        _ => assert false,
+    }
+}

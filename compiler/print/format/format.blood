@@ -9,11 +9,28 @@ pub enum FormatOutcome {
     Refused { reason: FormatRefusal },
 }
 
+/// The formatter's result for a byte range: already canonical, a replacement for the selected
+/// declarations, or a refusal.
+@derive(std.Eq)
+pub enum RangeFormatOutcome {
+    Unchanged,
+    Formatted { lo: u64, hi: u64, text: str },
+    Refused { reason: FormatRefusal },
+}
+
 /// One layout pass over `src`.
 priv enum LayoutPass {
     Built { text: str },
     LexFailed { at: u64 },
     ParseFailed { at: u64 },
+}
+
+/// Lay out a lex/parse pair into the single canonical candidate text.
+priv fn layout_built(move lex: blood.FormatLex, surface: blood.Surface) -> str {
+    let blood.FormatLex { header, items, crlf } = lex
+    let plan = build_plan(move items, surface)
+    let doc = layout_doc(header, plan)
+    render_doc(doc, blood.print.LINE_WIDTH, crlf)
 }
 
 priv fn layout_pass(src: str) -> LayoutPass {
@@ -23,10 +40,7 @@ priv fn layout_pass(src: str) -> LayoutPass {
     let surface = try { blood.parse(src)? } catch {
         blood.Rejected { diags } => return LayoutPass.ParseFailed { at: first_diag_at(diags) }
     }
-    let blood.FormatLex { header, items, crlf } = lex
-    let plan = build_plan(move items, surface)
-    let doc = layout_doc(header, plan)
-    LayoutPass.Built { text: render_doc(doc, blood.print.LINE_WIDTH, crlf) }
+    LayoutPass.Built { text: layout_built(lex, surface) }
 }
 
 /// Format `src` canonically; verifies tokens, parsed structure, and idempotence before returning.
@@ -52,5 +66,167 @@ pub fn format_source(src: str) -> FormatOutcome {
         FormatOutcome.Unchanged
     } else {
         FormatOutcome.Formatted { text: candidate }
+    }
+}
+
+/// A top-level declaration's full byte extent, including attributes, visibility, and attached docs.
+@derive(Copy)
+priv struct DeclExtent { priv lo: u64, priv hi: u64 }
+
+/// Widen `(lo, hi)` to also cover `[a, b]`.
+priv fn grow_extent(lo: u64, hi: u64, a: u64, b: u64) -> (u64, u64) {
+    let nlo = if a < lo { a } else { lo }
+    let nhi = if b > hi { b } else { hi }
+    (nlo, nhi)
+}
+
+/// Whether doc entry `d` anchors to this declaration: its span start, head, visibility token,
+/// an attribute, or its stripped extern-binding attribute.
+priv fn doc_targets_item(item: blood.SurfaceItem, d: blood.SurfaceDoc) -> bool {
+    if d.target == item.span.lo || d.target == item.head { return true }
+    match item.vis_span {
+        Option.Some(sp) => if sp.lo == d.target { return true },
+        Option.None => (),
+    }
+    match item.extern_binding {
+        Option.Some(sym) => match sym.attr_lo {
+            Option.Some(at) => if at == d.target { return true },
+            Option.None => (),
+        },
+        Option.None => (),
+    }
+    for attr in item.attrs {
+        if attr.span.lo == d.target { return true }
+    }
+    false
+}
+
+/// Full extent of `surface.items[index]`: its span, attributes, visibility token, and attached docs.
+priv fn decl_extent(surface: blood.Surface, index: u64) -> DeclExtent {
+    let item = surface.items[index]
+    let lo: u64 = item.span.lo.to_u64()
+    let hi: u64 = item.span.hi.to_u64()
+    for attr in item.attrs {
+        let (l, h) = grow_extent(lo, hi, attr.span.lo.to_u64(), attr.span.hi.to_u64())
+        lo = l
+        hi = h
+    }
+    match item.vis_span {
+        Option.Some(sp) => {
+            let (l, h) = grow_extent(lo, hi, sp.lo.to_u64(), sp.hi.to_u64())
+            lo = l
+            hi = h
+        }
+        Option.None => (),
+    }
+    match item.extern_binding {
+        Option.Some(sym) => match sym.attr_lo {
+            Option.Some(at) => {
+                let (l, h) = grow_extent(lo, hi, at.to_u64(), at.to_u64())
+                lo = l
+                hi = h
+            }
+            Option.None => (),
+        },
+        Option.None => (),
+    }
+    for d in surface.docs {
+        if doc_targets_item(item, d) {
+            let (l, h) = grow_extent(lo, hi, d.span.lo.to_u64(), d.span.hi.to_u64())
+            lo = l
+            hi = h
+        }
+    }
+    DeclExtent { lo, hi }
+}
+
+/// First and last top-level item indices whose full extent intersects `[lo, hi)`.
+priv fn select_items(surface: blood.Surface, lo: u64, hi: u64) -> Option<(u64, u64)> {
+    let first: Option<u64> = Option.None
+    let last: u64 = 0u64
+    for i in 0..surface.items.len() {
+        let e = decl_extent(surface, i)
+        if e.lo < hi && lo < e.hi {
+            if first is Option.None { first = Option.Some(i) }
+            last = i
+        }
+    }
+    match first {
+        Option.Some(f) => Option.Some((f, last)),
+        Option.None => Option.None,
+    }
+}
+
+/// Outcome of one unverified layout-and-splice step (no verification or recursion inside).
+priv enum RangePass {
+    Unchanged,
+    Refused { reason: FormatRefusal },
+    Applied { lo: u64, hi: u64, text: str, spliced: str },
+}
+
+/// Lay out the whole source once, splice the selected declarations' canonical slice into `src`,
+/// and return the old span, replacement, and spliced buffer. No verification is performed here.
+priv fn range_pass(src: str, lo: u64, hi: u64) -> RangePass {
+    let lex = try { blood.lex_format(src)? } catch {
+        blood.Rejected { diags } => return RangePass.Refused { reason: FormatRefusal.LexError { at: first_diag_at(diags) } }
+    }
+    let surface = try { blood.parse(src)? } catch {
+        blood.Rejected { diags } => return RangePass.Refused { reason: FormatRefusal.ParseError { at: first_diag_at(diags) } }
+    }
+    let (first, last) = match select_items(surface, lo, hi) {
+        Option.Some(bounds) => bounds,
+        Option.None => return RangePass.Unchanged,
+    }
+    let old_lo = decl_extent(surface, first).lo
+    let old_hi = decl_extent(surface, last).hi
+    let count = surface.items.len()
+    let candidate = layout_built(lex, surface)
+    let cand_surface = try { blood.parse(candidate)? } catch {
+        blood.Rejected { diags } => return RangePass.Refused { reason: FormatRefusal.ParseError { at: first_diag_at(diags) } }
+    }
+    if cand_surface.items.len() != count || last >= cand_surface.items.len() {
+        return RangePass.Refused { reason: FormatRefusal.SyntaxChanged }
+    }
+    let new_lo = decl_extent(cand_surface, first).lo
+    let new_hi = decl_extent(cand_surface, last).hi
+    if old_lo > old_hi || old_hi > src.len
+        || new_lo > new_hi || new_hi > candidate.len
+        || !std.text.is_char_boundary(src, old_lo) || !std.text.is_char_boundary(src, old_hi)
+        || !std.text.is_char_boundary(candidate, new_lo) || !std.text.is_char_boundary(candidate, new_hi)
+    {
+        return RangePass.Refused { reason: FormatRefusal.SyntaxChanged }
+    }
+    let text = candidate[new_lo..new_hi].clone()
+    if text == src[old_lo..old_hi] {
+        return RangePass.Unchanged
+    }
+    let spliced = ""
+    spliced.push(src[0..old_lo])
+    spliced.push(text)
+    spliced.push(src[old_hi..src.len()])
+    RangePass.Applied { lo: old_lo, hi: old_hi, text, spliced }
+}
+
+/// Format only the top-level declarations whose full extent intersects `[lo, hi)`, keeping every
+/// other byte of `src` unchanged; verifies the spliced buffer and its idempotence before returning.
+pub fn format_range(src: str, lo: u64, hi: u64) -> RangeFormatOutcome {
+    if lo > hi || hi > src.len {
+        return RangeFormatOutcome.Refused { reason: FormatRefusal.InvalidRange }
+    }
+    match range_pass(src, lo, hi) {
+        RangePass.Unchanged => RangeFormatOutcome.Unchanged,
+        RangePass.Refused { reason } => RangeFormatOutcome.Refused { reason },
+        RangePass.Applied { lo: old_lo, hi: old_hi, text, spliced } => {
+            match verify_candidate(src, spliced) {
+                Option.Some(reason) => return RangeFormatOutcome.Refused { reason },
+                Option.None => (),
+            }
+            match range_pass(spliced, old_lo, old_lo + text.len) {
+                RangePass.Unchanged => (),
+                RangePass.Refused { reason } => return RangeFormatOutcome.Refused { reason },
+                RangePass.Applied { .. } => return RangeFormatOutcome.Refused { reason: FormatRefusal.NotIdempotent },
+            }
+            RangeFormatOutcome.Formatted { lo: old_lo, hi: old_hi, text }
+        }
     }
 }
