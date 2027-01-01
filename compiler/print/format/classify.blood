@@ -28,6 +28,9 @@ priv struct LayoutPlan {
     priv sig_clause: Vec<u8>,
     priv assign_eq: Vec<u8>,
     priv assign_end: Vec<u8>,
+    priv chain_opens: Vec<u32>,
+    priv chain_closes: Vec<u32>,
+    priv chain_break: Vec<u8>,
 }
 
 priv fn build_plan(move items: Vec<blood.FormatLexItem>, surface: blood.Surface) -> LayoutPlan {
@@ -56,6 +59,9 @@ priv fn build_plan(move items: Vec<blood.FormatLexItem>, surface: blood.Surface)
         sig_clause: zero_flags(n),
         assign_eq: zero_flags(n),
         assign_end: zero_flags(n),
+        chain_opens: filled_u32(n, 0u32),
+        chain_closes: filled_u32(n, 0u32),
+        chain_break: zero_flags(n),
     }
     annotate(mut plan, surface)
     plan
@@ -1053,6 +1059,10 @@ priv fn mark_signature(
         Option.None => tok_first_at_or_after(plan.toks, span.lo) ?? return,
     };
     let start_lex = plan.toks.lex[start_ord]
+    let has_body = match body {
+        Option.Some(_) => true,
+        Option.None => false,
+    };
     let end_ord: u64 = match body {
         Option.Some(id) => {
             let bsp = expr_span(surface, id)
@@ -1111,8 +1121,9 @@ priv fn mark_signature(
         }
         Option.None => after_params,
     };
-    if scan_start < end_ord {
-        mark_clause_rows(mut plan, surface, scan_start, end_ord, needs_row, fails_row, true)
+    let scan_end = if has_body { end_ord } else { end_ord + 1u64 };
+    if scan_start < scan_end {
+        mark_clause_rows(mut plan, surface, scan_start, scan_end, needs_row, fails_row, true)
     }
 }
 
@@ -1239,6 +1250,245 @@ priv fn mark_assignments(mut plan: LayoutPlan, surface: blood.Surface) {
     }
 }
 
+/// Whether the expression span is enclosed by a matching pair of outer parentheses.
+priv fn expr_is_paren_wrapped(plan: LayoutPlan, surface: blood.Surface, index: u64) -> bool {
+    if index >= surface.exprs.len() { return false }
+    let sp = surface.exprs[index].span
+    if sp.hi <= sp.lo { return false }
+    let open_ord = tok_exact(plan.toks, sp.lo) ?? return false
+    let close_ord = tok_ending(plan.toks, sp.hi) ?? return false
+    if close_ord <= open_ord + 1u64 { return false }
+    let open_lex = plan.toks.lex[open_ord]
+    let close_lex = plan.toks.lex[close_ord]
+    if !lex_is_punct(plan.items, open_lex, blood.Punct.LParen) { return false }
+    if !lex_is_punct(plan.items, close_lex, blood.Punct.RParen) { return false }
+    plan.pair[open_lex] == close_lex.to_u32()
+}
+
+/// Token item indices of the expression's content after peeling any whole-expression parens.
+priv fn effective_expr_lex_bounds(
+    plan: LayoutPlan,
+    surface: blood.Surface,
+    index: u64,
+) -> Option<(u64, u64)> {
+    if index >= surface.exprs.len() { return Option.None }
+    let sp = surface.exprs[index].span
+    if sp.hi <= sp.lo { return Option.None }
+    let lo_ord = tok_exact(plan.toks, sp.lo) ?? return Option.None
+    let hi_ord = tok_ending(plan.toks, sp.hi) ?? return Option.None
+    while hi_ord > lo_ord + 1u64 {
+        let lo_lex = plan.toks.lex[lo_ord]
+        let hi_lex = plan.toks.lex[hi_ord]
+        let wrapped = lex_is_punct(plan.items, lo_lex, blood.Punct.LParen)
+            && lex_is_punct(plan.items, hi_lex, blood.Punct.RParen)
+            && plan.pair[lo_lex] == hi_lex.to_u32()
+        if !wrapped { break }
+        lo_ord = lo_ord + 1u64
+        hi_ord = hi_ord - 1u64
+    }
+    if lo_ord > hi_ord { return Option.None }
+    Option.Some((plan.toks.lex[lo_ord], plan.toks.lex[hi_ord]))
+}
+
+/// Mark every whole-expression wrapper paren pair of one expression as a fitting group.
+priv fn mark_expr_parens(mut plan: LayoutPlan, surface: blood.Surface, index: u64) {
+    if index >= surface.exprs.len() { return }
+    let sp = surface.exprs[index].span
+    if sp.hi <= sp.lo { return }
+    let lo_ord = tok_exact(plan.toks, sp.lo) ?? return
+    let hi_ord = tok_ending(plan.toks, sp.hi) ?? return
+    while hi_ord > lo_ord + 1u64 {
+        let lo_lex = plan.toks.lex[lo_ord]
+        let hi_lex = plan.toks.lex[hi_ord]
+        if !lex_is_punct(plan.items, lo_lex, blood.Punct.LParen) { break }
+        if !lex_is_punct(plan.items, hi_lex, blood.Punct.RParen) { break }
+        if plan.pair[lo_lex] != hi_lex.to_u32() { break }
+        mark_group_pair(mut plan, lo_lex, hi_lex)
+        lo_ord = lo_ord + 1u64
+        hi_ord = hi_ord - 1u64
+    }
+}
+
+priv fn is_member_chain_kind(kind: blood.SurfaceExprKind) -> bool {
+    match kind {
+        blood.SurfaceExprKind.DotCall { .. } => true,
+        blood.SurfaceExprKind.Field { .. } => true,
+        blood.SurfaceExprKind.Call { .. } => true,
+        blood.SurfaceExprKind.Index { .. } => true,
+        blood.SurfaceExprKind.ByteSlice { .. } => true,
+        blood.SurfaceExprKind.Applied { .. } => true,
+        blood.SurfaceExprKind.Propagate { .. } => true,
+        _ => false,
+    }
+}
+
+/// The `dot` token after a member receiver/field base expression.
+priv fn dot_lex_after_child(plan: LayoutPlan, surface: blood.Surface, child: blood.SurfaceExprId) -> Option<u64> {
+    let ci = child.index()
+    if ci >= surface.exprs.len() { return Option.None }
+    let sp = surface.exprs[ci].span
+    if sp.hi <= sp.lo { return Option.None }
+    let ord = tok_first_at_or_after(plan.toks, sp.hi) ?? return Option.None
+    let lex = plan.toks.lex[ord]
+    if lex_is_punct(plan.items, lex, blood.Punct.Dot) { Option.Some(lex) } else { Option.None }
+}
+
+/// Mark binary operator chains at their outermost precedence and mark their break tokens.
+priv fn mark_binary_chains(mut plan: LayoutPlan, surface: blood.Surface) {
+    let n = surface.exprs.len()
+    let skip = zero_flags(n)
+    for i in 0..n {
+        match surface.exprs[i].kind {
+            blood.SurfaceExprKind.Binary { op, lhs, .. } => {
+                let li = lhs.index()
+                if li < n && !expr_is_paren_wrapped(plan, surface, li) {
+                    let same = match surface.exprs[li].kind {
+                        blood.SurfaceExprKind.Binary { op: lop, .. } => blood.pratt_level(lop) == blood.pratt_level(op),
+                        _ => false,
+                    }
+                    if same { skip[li] = 1u8 }
+                }
+            }
+            blood.SurfaceExprKind.Assign { value, .. } => {
+                // Compound assignment lowers to `place = place + rhs`; its synthetic Binary shares
+                // the assignment's start (the single written place token), unlike a real `x = a + b`.
+                let vi = value.index()
+                if vi < n {
+                    let asp = surface.exprs[i].span
+                    let vsp = surface.exprs[vi].span
+                    if vsp.lo == asp.lo && surface.exprs[vi].kind is blood.SurfaceExprKind.Binary { .. } {
+                        skip[vi] = 1u8
+                    }
+                }
+            }
+            _ => (),
+        }
+    }
+    for i in 0..n {
+        if skip[i] != 0u8 { continue }
+        let op0 = match surface.exprs[i].kind {
+            blood.SurfaceExprKind.Binary { op, .. } => op,
+            _ => continue,
+        }
+        let level = blood.pratt_level(op0)
+        let ops: Vec<u64> = []
+        let cur = i
+        loop {
+            let kind = surface.exprs[cur].kind
+            match kind {
+                blood.SurfaceExprKind.Binary { op: node_op, lhs, .. } => {
+                    if blood.pratt_level(node_op) != level { break }
+                    let lsp = expr_span(surface, lhs)
+                    let ord = tok_first_at_or_after(plan.toks, lsp.hi) ?? break
+                    let lex = plan.toks.lex[ord]
+                    if !lex_is_punct(plan.items, lex, blood.pratt_binop_info(node_op).1) { break }
+                    ops.push(lex)
+                    let li = lhs.index()
+                    if li >= n || expr_is_paren_wrapped(plan, surface, li) { break }
+                    let same = match surface.exprs[li].kind {
+                        blood.SurfaceExprKind.Binary { op: lop, .. } => blood.pratt_level(lop) == level,
+                        _ => false,
+                    }
+                    if !same { break }
+                    cur = li
+                }
+                _ => break,
+            }
+        }
+        if ops.len() == 0u64 { continue }
+        ops.reverse()
+        let bounds = effective_expr_lex_bounds(plan, surface, i) ?? continue
+        plan.chain_opens[bounds.0] = plan.chain_opens[bounds.0] + 1u32
+        plan.chain_closes[bounds.1] = plan.chain_closes[bounds.1] + 1u32
+        for lex in ops { plan.chain_break[lex] = 1u8 }
+    }
+}
+
+/// Mark member/call chains at their outermost postfix expression and mark break dots.
+priv fn mark_member_chains(mut plan: LayoutPlan, surface: blood.Surface) {
+    let n = surface.exprs.len()
+    let skip = zero_flags(n)
+    for i in 0..n {
+        let child_opt: Option<blood.SurfaceExprId> = match surface.exprs[i].kind {
+            blood.SurfaceExprKind.DotCall { recv, .. } => Option.Some(recv),
+            blood.SurfaceExprKind.Field { base, .. } => Option.Some(base),
+            blood.SurfaceExprKind.Call { callee, .. } => Option.Some(callee),
+            blood.SurfaceExprKind.Index { base, .. } => Option.Some(base),
+            blood.SurfaceExprKind.ByteSlice { base, .. } => Option.Some(base),
+            blood.SurfaceExprKind.Applied { base, .. } => Option.Some(base),
+            blood.SurfaceExprKind.Propagate { operand } => Option.Some(operand),
+            _ => Option.None,
+        }
+        match child_opt {
+            Option.Some(child) => {
+                let ci = child.index()
+                if ci < n && is_member_chain_kind(surface.exprs[ci].kind)
+                    && !expr_is_paren_wrapped(plan, surface, ci) {
+                    skip[ci] = 1u8
+                }
+            }
+            Option.None => (),
+        }
+    }
+    for i in 0..n {
+        if skip[i] != 0u8 { continue }
+        if !is_member_chain_kind(surface.exprs[i].kind) { continue }
+        let dots: Vec<u64> = []
+        let cur = i
+        loop {
+            let kind = surface.exprs[cur].kind
+            let child_opt: Option<blood.SurfaceExprId> = match kind {
+                blood.SurfaceExprKind.DotCall { recv, .. } => {
+                    match dot_lex_after_child(plan, surface, recv) {
+                        Option.Some(lex) => dots.push(lex),
+                        Option.None => (),
+                    }
+                    Option.Some(recv)
+                }
+                blood.SurfaceExprKind.Field { base, .. } => {
+                    match dot_lex_after_child(plan, surface, base) {
+                        Option.Some(lex) => dots.push(lex),
+                        Option.None => (),
+                    }
+                    Option.Some(base)
+                }
+                blood.SurfaceExprKind.Call { callee, .. } => Option.Some(callee),
+                blood.SurfaceExprKind.Index { base, .. } => Option.Some(base),
+                blood.SurfaceExprKind.ByteSlice { base, .. } => Option.Some(base),
+                blood.SurfaceExprKind.Applied { base, .. } => Option.Some(base),
+                blood.SurfaceExprKind.Propagate { operand } => Option.Some(operand),
+                _ => break,
+            }
+            match child_opt {
+                Option.Some(child) => {
+                    let ci = child.index()
+                    if ci >= n { break }
+                    if expr_is_paren_wrapped(plan, surface, ci) { break }
+                    cur = ci
+                }
+                Option.None => break,
+            }
+        }
+        dots.reverse()
+        if dots.len() < 2u64 { continue }
+        let bounds = effective_expr_lex_bounds(plan, surface, i) ?? continue
+        plan.chain_opens[bounds.0] = plan.chain_opens[bounds.0] + 1u32
+        plan.chain_closes[bounds.1] = plan.chain_closes[bounds.1] + 1u32
+        let k: u64 = 1u64
+        while k < dots.len() {
+            plan.chain_break[dots[k]] = 2u8
+            k = k + 1u64
+        }
+    }
+}
+
+/// Mark parenthesized expression groups and binary/member chain groups in expressions.
+priv fn mark_expression_chains(mut plan: LayoutPlan, surface: blood.Surface) {
+    for i in 0..surface.exprs.len() { mark_expr_parens(mut plan, surface, i) }
+    mark_binary_chains(mut plan, surface)
+    mark_member_chains(mut plan, surface)
+}
+
 priv fn annotate(mut plan: LayoutPlan, surface: blood.Surface) {
     // Expression structure: blocks, statement chains, arms, unary operators, closures.
     let brace_closure_blocks = closure_brace_blocks(surface)
@@ -1351,6 +1601,7 @@ priv fn annotate(mut plan: LayoutPlan, surface: blood.Surface) {
         Option.Some(span) => mark_dotted_name_span(mut plan, span),
         Option.None => (),
     }
+    mark_expression_chains(mut plan, surface)
     mark_assignments(mut plan, surface)
     mark_newline_leading_dots(mut plan)
 }

@@ -1,0 +1,110 @@
+namespace blood.print.format;
+
+priv fn chain_fmt(src: str) -> str {
+    match format_source(src) {
+        .Unchanged => src.clone(),
+        .Formatted { text } => text,
+        .Refused { reason } => { let _ = reason; assert false; "" }
+    }
+}
+
+priv fn chain_repeat(chunk: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(chunk) }
+    out
+}
+
+priv fn chain_pad(prefix: str, n: u64) -> str {
+    let out = prefix.clone()
+    for _ in 0..n { out.push("e") }
+    out
+}
+
+test "wrap breaks long binary chains before the operator" {
+    let bare_src = "fn f() {\n    first_long_condition_name_ready && second_long_condition_name_ready && third_long_condition_name_ready\n}\n"
+    let bare_want = "fn f() {\n    first_long_condition_name_ready\n        && second_long_condition_name_ready\n        && third_long_condition_name_ready\n}\n"
+    assert chain_fmt(bare_src) == bare_want
+
+    let allowed_src = "fn f() {\n    let allowed = subject_configuration_is_ready && remote_configuration_is_ready && cache_configuration_is_ready\n}\n"
+    let allowed_want = "fn f() {\n    let allowed =\n        subject_configuration_is_ready\n            && remote_configuration_is_ready\n            && cache_configuration_is_ready\n}\n"
+    assert chain_fmt(allowed_src) == allowed_want
+
+    let short_src = "fn f() {\n    first_condition && second_condition\n}\n"
+    assert chain_fmt(short_src) == short_src
+
+    let paren_src = "fn f() {\n    first_short_condition && (first_long_condition_name_ready && second_long_condition_name_ready && third_long_condition_name_ready)\n}\n"
+    let paren_want = "fn f() {\n    first_short_condition\n        && (\n            first_long_condition_name_ready\n                && second_long_condition_name_ready\n                && third_long_condition_name_ready\n        )\n}\n"
+    assert chain_fmt(paren_src) == paren_want
+
+    let mixed_src = "fn f() {\n    first_long_addend_condition_name + second_long_factor_condition_name * third_long_factor_condition_name\n}\n"
+    let mixed_want = "fn f() {\n    first_long_addend_condition_name\n        + second_long_factor_condition_name * third_long_factor_condition_name\n}\n"
+    assert chain_fmt(mixed_src) == mixed_want
+
+    let mixed_nested_src = "fn f() {\n    first_long_addend_condition_name + second_long_factor_condition_name * third_long_factor_condition_name * fourth_long_factor_condition_name\n}\n"
+    let mixed_nested_want = "fn f() {\n    first_long_addend_condition_name\n        + second_long_factor_condition_name\n            * third_long_factor_condition_name\n            * fourth_long_factor_condition_name\n}\n"
+    assert chain_fmt(mixed_nested_src) == mixed_nested_want
+}
+
+test "wrap breaks long member and call chains before the dot" {
+    let chain_src = "fn f() {\n    receiver.first_chain_step_handler().second_chain_step_handler(argument_name).third_chain_step_handler()\n}\n"
+    let chain_want = "fn f() {\n    receiver.first_chain_step_handler()\n        .second_chain_step_handler(argument_name)\n        .third_chain_step_handler()\n}\n"
+    assert chain_fmt(chain_src) == chain_want
+
+    let let_src = "fn f() {\n    let out = receiver.first_chain_step_handler().second_chain_step_handler(argument_name).third_chain_step_handler()\n}\n"
+    let let_want = "fn f() {\n    let out =\n        receiver.first_chain_step_handler()\n            .second_chain_step_handler(argument_name)\n            .third_chain_step_handler()\n}\n"
+    assert chain_fmt(let_src) == let_want
+
+    let args_src = "fn f() {\n    receiver.first_step().second_step(first_argument_name, second_argument_name, third_argument_name, fourth_argument_name).third_step()\n}\n"
+    let args_want = "fn f() {\n    receiver.first_step()\n        .second_step(\n            first_argument_name,\n            second_argument_name,\n            third_argument_name,\n            fourth_argument_name\n        )\n        .third_step()\n}\n"
+    assert chain_fmt(args_src) == args_want
+
+    let short_src = "fn f() {\n    receiver.first_step().second_step(argument_name)\n}\n"
+    assert chain_fmt(short_src) == short_src
+
+    let closure_src = "fn f() {\n    receiver.first_step().second_step(argument_name) { x => x }\n}\n"
+    let closure_want = "fn f() {\n    receiver.first_step()\n        .second_step(argument_name) {\n            x => x\n        }\n}\n"
+    assert chain_fmt(closure_src) == closure_want
+}
+
+test "wrap chains inside blocks and calls are idempotent" {
+    let err = chain_pad("E", 84u64)
+    for src: str in [
+        "fn f() {\n    first_long_condition_name_ready && second_long_condition_name_ready && third_long_condition_name_ready\n}\n",
+        "fn f() {\n    let allowed = subject_configuration_is_ready && remote_configuration_is_ready && cache_configuration_is_ready\n}\n",
+        "fn f() {\n    first_short_condition && (first_long_condition_name_ready && second_long_condition_name_ready && third_long_condition_name_ready)\n}\n",
+        "fn f() {\n    first_long_addend_condition_name + second_long_factor_condition_name * third_long_factor_condition_name\n}\n",
+        "fn f() {\n    first_long_addend_condition_name + second_long_factor_condition_name * third_long_factor_condition_name * fourth_long_factor_condition_name\n}\n",
+        "fn f() {\n    receiver.first_chain_step_handler().second_chain_step_handler(argument_name).third_chain_step_handler()\n}\n",
+        "fn f() {\n    let out = receiver.first_chain_step_handler().second_chain_step_handler(argument_name).third_chain_step_handler()\n}\n",
+        "fn f() {\n    receiver.first_step().second_step(first_argument_name, second_argument_name, third_argument_name, fourth_argument_name).third_step()\n}\n",
+        "fn f() {\n    receiver.first_step().second_step(argument_name) { x => x }\n}\n",
+        "fn f() {\n    if ok {\n        let nested = outer_function(first_long_condition_name_ready && second_long_condition_name_ready && third_long_condition_name_ready, other)\n    }\n}\n",
+        "fn f() {\n    outer_function(receiver.first_chain_step_handler().second_chain_step_handler(argument_name).third_chain_step_handler())\n}\n",
+        "fn f() {\n    let long = ${err}\n    receiver.first_chain_step_handler().second_chain_step_handler(argument_name).third_chain_step_handler()\n}\n",
+    ] {
+        let once = chain_fmt(src)
+        assert chain_fmt(once) == once
+    }
+}
+
+test "wrap keeps long member names and deep nesting safe" {
+    let member = chain_pad("m", 127u64)
+    let member_src = "fn f() {\n    receiver_with_long_prefix.${member}()\n}\n"
+    let member_out = chain_fmt(member_src)
+    assert member_out == member_src
+    assert member_out.contains(member)
+
+    let parens = "x"
+    for _ in 0..60 { parens = "(${parens})" }
+    let paren_src = "fn f() {\n    ${parens}\n}\n"
+    let paren_once = chain_fmt(paren_src)
+    assert paren_once.len > 0u64
+    assert chain_fmt(paren_once) == paren_once
+
+    let calls = "x"
+    for _ in 0..60 { calls = "g(${calls})" }
+    let call_src = "fn f() {\n    ${calls}\n}\n"
+    let call_once = chain_fmt(call_src)
+    assert call_once.len > 0u64
+    assert chain_fmt(call_once) == call_once
+}

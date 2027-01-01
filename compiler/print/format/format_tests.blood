@@ -171,3 +171,10 @@ test "format source is idempotent and preserves tokens" {
         assert verify_candidate(src, once) is Option.None
     }
 }
+
+test "format source wraps a bodyless signature forwarding fails" {
+    let src = "impl T for S {\n    fn run(callback: |u64| -> u64 fails E, very_long_first_parameter_name: u64, very_long_second_parameter_name: u64) -> u64 fails E\n}\n"
+    let want = "impl T for S {\n    fn run(\n        callback: | u64 | -> u64 fails E,\n        very_long_first_parameter_name: u64,\n        very_long_second_parameter_name: u64\n    ) -> u64\n        fails E\n}\n"
+    assert fmt(src) == want
+    assert fmt(want) == want
+}

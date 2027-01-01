@@ -2,13 +2,14 @@
 namespace blood.print.format;
 
 @derive(Copy, std.Eq)
-priv enum FrameKind { Root, Block, Group, SigParams, SigClauses, Sig, Assign }
+priv enum FrameKind { Root, Block, Group, SigParams, SigClauses, Sig, Assign, Chain }
 
 priv struct Frame {
     priv parts: Vec<Doc>,
     priv kind: FrameKind,
     priv close_lex: u64,
     priv saw_comment: bool,
+    priv split: u64,
 }
 
 priv struct DocBuild {
@@ -199,7 +200,7 @@ priv fn mark_top_comment(mut b: DocBuild) {
 }
 
 priv fn push_frame(mut b: DocBuild, kind: FrameKind, close_lex: u64) {
-    b.frames.push(Frame { parts: [], kind, close_lex, saw_comment: false })
+    b.frames.push(Frame { parts: [], kind, close_lex, saw_comment: false, split: 0u64 })
 }
 
 priv fn pop_block_frame(mut b: DocBuild) {
@@ -287,6 +288,48 @@ priv fn close_assign_frame(mut b: DocBuild) {
     let doc = Doc.group([Doc.indent(inner)])
     let parent = b.frames.len() - 1u64
     b.frames[parent].parts.push(doc)
+}
+
+/// Insert a chain continuation break into the innermost chain frame and record its split point.
+priv fn push_chain_break(mut b: DocBuild, kind: LineKind) {
+    if b.frames.len() <= 1u64 { return }
+    let last = b.frames.len() - 1u64
+    if b.frames[last].kind != FrameKind.Chain { return }
+    if b.frames[last].split == 0u64 {
+        b.frames[last].split = b.frames[last].parts.len()
+    }
+    b.frames[last].parts.push(Doc.line(kind))
+}
+
+/// Close the innermost chain frame into a fitting group: its first segment stays on the line
+/// and continuation segments indent one level.
+priv fn close_chain_frame(mut b: DocBuild) {
+    if b.frames.len() <= 1u64 { return }
+    let last = b.frames.len() - 1u64
+    if b.frames[last].kind != FrameKind.Chain { return }
+    let frame = b.frames.pop() ?? return
+    let n = frame.parts.len()
+    let split = if frame.split == 0u64 || frame.split > n { n } else { frame.split }
+    let head: Vec<Doc> = []
+    let tail: Vec<Doc> = []
+    for i in 0..n {
+        if i < split {
+            head.push(frame.parts[i].clone())
+        } else {
+            tail.push(frame.parts[i].clone())
+        }
+    }
+    let doc: Doc = if tail.len() == 0u64 {
+        Doc.concat(head)
+    } else {
+        Doc.group([Doc.concat(head), Doc.indent(tail)])
+    }
+    let parent = b.frames.len() - 1u64
+    b.frames[parent].parts.push(doc)
+}
+
+priv fn close_chain_frames(mut b: DocBuild, count: u32) {
+    for _ in 0..count.to_u64() { close_chain_frame(mut b) }
 }
 
 /// Emit a significant token with canonical inline spacing before it.
@@ -408,11 +451,13 @@ priv fn process_lex(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
             Option.None => false,
         }
         close_group_frame(mut b, lex, item.text, brace)
+        close_chain_frames(mut b, plan.chain_closes[lex])
         after_token(mut b, plan, lex)
         return
     }
     if is_params_close {
         close_params_frame(mut b, lex, item.text)
+        close_chain_frames(mut b, plan.chain_closes[lex])
         after_token(mut b, plan, lex)
         return
     }
@@ -490,6 +535,18 @@ priv fn process_lex(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
         b.prev_tok = Option.None
     }
 
+    let chain_open_count = plan.chain_opens[lex]
+    for _ in 0..chain_open_count.to_u64() { push_frame(mut b, FrameKind.Chain, 0u64) }
+    let chain_break_kind = plan.chain_break[lex]
+    if chain_break_kind != 0u8 && b.line_open {
+        if chain_break_kind == 1u8 {
+            push_chain_break(mut b, LineKind.Space)
+        } else {
+            push_chain_break(mut b, LineKind.Soft)
+        }
+        b.prev_tok = Option.None
+    }
+
     if match lex_punct(plan.items, lex) {
         Option.Some(p) => p is blood.Punct.Comma,
         Option.None => false,
@@ -523,6 +580,7 @@ priv fn process_lex(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
         b.pending_open = true
         b.open_line = true
     }
+    close_chain_frames(mut b, plan.chain_closes[lex])
     after_token(mut b, plan, lex)
 }
 
@@ -541,7 +599,7 @@ priv fn layout_doc(header: str, plan: LayoutPlan) -> Doc {
         return Doc.concat([Doc.text(header), Doc.line(.Hard)])
     }
     let frames: Vec<Frame> = []
-    frames.push(Frame { parts: [], kind: FrameKind.Root, close_lex: 0u64, saw_comment: false })
+    frames.push(Frame { parts: [], kind: FrameKind.Root, close_lex: 0u64, saw_comment: false, split: 0u64 })
     let b = DocBuild {
         frames,
         line_open: false,
@@ -559,6 +617,6 @@ priv fn layout_doc(header: str, plan: LayoutPlan) -> Doc {
     }
     for lex in 0..n { process_lex(mut b, plan, lex) }
     if b.line_open { push_part(mut b, Doc.line(.Hard)) }
-    let root = b.frames.pop() ?? Frame { parts: [], kind: FrameKind.Root, close_lex: 0u64, saw_comment: false }
+    let root = b.frames.pop() ?? Frame { parts: [], kind: FrameKind.Root, close_lex: 0u64, saw_comment: false, split: 0u64 }
     Doc.concat(root.parts)
 }
