@@ -16,12 +16,7 @@ priv enum LayoutPass {
     ParseFailed { at: u64 },
 }
 
-priv enum Built {
-    Text { text: str },
-    Refused { reason: FormatRefusal },
-}
-
-priv fn layout_pass(src: str, preserve_newlines: bool) -> LayoutPass {
+priv fn layout_pass(src: str) -> LayoutPass {
     let lex = try { blood.lex_format(src)? } catch {
         blood.Rejected { diags } => return LayoutPass.LexFailed { at: first_diag_at(diags) }
     }
@@ -30,46 +25,25 @@ priv fn layout_pass(src: str, preserve_newlines: bool) -> LayoutPass {
     }
     let blood.FormatLex { header, items, crlf } = lex
     let plan = build_plan(move items, surface)
-    plan.preserve_newlines = preserve_newlines
     let doc = layout_doc(header, plan)
     LayoutPass.Built { text: render_doc(doc, blood.print.LINE_WIDTH, crlf) }
 }
 
-/// Lay out and verify `src`; a parse-changing flat layout retries with source newlines kept.
-priv fn layout_verified(src: str) -> Built {
-    let first = match layout_pass(src, false) {
-        .Built { text } => text,
-        .LexFailed { at } => return Built.Refused { reason: FormatRefusal.LexError { at } },
-        .ParseFailed { at } => return Built.Refused { reason: FormatRefusal.ParseError { at } },
-    }
-    match verify_candidate(src, first) {
-        Option.None => return Built.Text { text: first },
-        Option.Some(reason) => {
-            if !(reason is FormatRefusal.SyntaxChanged) {
-                return Built.Refused { reason }
-            }
-        },
-    }
-    let kept = match layout_pass(src, true) {
-        .Built { text } => text,
-        .LexFailed { at } => return Built.Refused { reason: FormatRefusal.LexError { at } },
-        .ParseFailed { at } => return Built.Refused { reason: FormatRefusal.ParseError { at } },
-    }
-    match verify_candidate(src, kept) {
-        Option.None => Built.Text { text: kept },
-        Option.Some(reason) => Built.Refused { reason },
-    }
-}
-
 /// Format `src` canonically; verifies tokens, parsed structure, and idempotence before returning.
 pub fn format_source(src: str) -> FormatOutcome {
-    let candidate = match layout_verified(src) {
-        .Text { text } => text,
-        .Refused { reason } => return FormatOutcome.Refused { reason },
+    let candidate = match layout_pass(src) {
+        .Built { text } => text,
+        .LexFailed { at } => return FormatOutcome.Refused { reason: FormatRefusal.LexError { at } },
+        .ParseFailed { at } => return FormatOutcome.Refused { reason: FormatRefusal.ParseError { at } },
     }
-    let second = match layout_verified(candidate) {
-        .Text { text } => text,
-        .Refused { reason } => return FormatOutcome.Refused { reason },
+    match verify_candidate(src, candidate) {
+        Option.Some(reason) => return FormatOutcome.Refused { reason },
+        Option.None => (),
+    }
+    let second = match layout_pass(candidate) {
+        .Built { text } => text,
+        .LexFailed { at } => return FormatOutcome.Refused { reason: FormatRefusal.LexError { at } },
+        .ParseFailed { at } => return FormatOutcome.Refused { reason: FormatRefusal.ParseError { at } },
     }
     if second != candidate {
         return FormatOutcome.Refused { reason: FormatRefusal.NotIdempotent }

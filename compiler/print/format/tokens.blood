@@ -29,8 +29,6 @@ priv fn build_tokens(items: Vec<blood.FormatLexItem>) -> TokenMap {
 
 priv fn tok_count(t: TokenMap) -> u64 { t.starts.len() }
 
-priv fn tok_lex(t: TokenMap, ord: u64) -> u64 { t.lex[ord] }
-
 /// Token ordinal whose span starts exactly at `at`, if any.
 priv fn tok_exact(t: TokenMap, at: u32) -> Option<u64> {
     let lo: u64 = 0u64
@@ -89,8 +87,6 @@ priv fn lex_punct(items: Vec<blood.FormatLexItem>, lex: u64) -> Option<blood.Pun
     }
 }
 
-priv fn punct_is(p: blood.Punct, want: blood.Punct) -> bool { p == want }
-
 priv fn is_comment_item(it: blood.FormatLexItem) -> bool {
     match it.kind {
         blood.FormatLexItemKind.Token { .. } => false,
@@ -101,10 +97,6 @@ priv fn is_comment_item(it: blood.FormatLexItem) -> bool {
 
 priv fn is_line_comment(it: blood.FormatLexItem) -> bool {
     it.kind is blood.FormatLexItemKind.LineComment
-}
-
-priv fn is_doc_comment(it: blood.FormatLexItem) -> bool {
-    it.kind is blood.FormatLexItemKind.DocComment
 }
 
 /// Zero-filled byte flags of length `n`.

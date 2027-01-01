@@ -18,7 +18,6 @@ priv struct LayoutPlan {
     priv pipe_open: Vec<u8>,
     priv pipe_close: Vec<u8>,
     priv path_head: Vec<u8>,
-    priv preserve_newlines: bool,
 }
 
 priv fn build_plan(move items: Vec<blood.FormatLexItem>, surface: blood.Surface) -> LayoutPlan {
@@ -37,7 +36,6 @@ priv fn build_plan(move items: Vec<blood.FormatLexItem>, surface: blood.Surface)
         pipe_open: zero_flags(n),
         pipe_close: zero_flags(n),
         path_head: zero_flags(n),
-        preserve_newlines: false,
     }
     annotate(mut plan, surface)
     plan
@@ -148,13 +146,39 @@ priv fn mark_body_break(mut plan: LayoutPlan, surface: blood.Surface, body: bloo
     if sp.hi > sp.lo { mark_break_at(mut plan, sp.lo) }
 }
 
-priv fn mark_arm_list(mut plan: LayoutPlan, surface: blood.Surface, span: blood.TextSpan, arms: Vec<blood.SurfaceArm>, pass_on: bool) {
+priv fn mark_arm_list(
+    mut plan: LayoutPlan,
+    surface: blood.Surface,
+    span: blood.TextSpan,
+    arms: Vec<blood.SurfaceArm>,
+    pass_on: bool,
+) {
     mark_trailing_block(mut plan, span)
     for arm in arms {
         let ps = surface.pats[arm.pat.index()].span
         mark_break_at(mut plan, ps.lo)
     }
     if pass_on { mark_pass_on_arm(mut plan, span) }
+}
+
+priv fn next_token_lex(items: Vec<blood.FormatLexItem>, lex: u64) -> Option<u64> {
+    let i = lex + 1u64
+    while i < items.len() {
+        match items[i].kind {
+            blood.FormatLexItemKind.Token { .. } => return Option.Some(i),
+            blood.FormatLexItemKind.LineComment => (),
+            blood.FormatLexItemKind.DocComment => (),
+        }
+        i = i + 1u64
+    }
+    Option<u64>.None
+}
+
+priv fn is_pass_on_at(plan: LayoutPlan, lex: u64) -> bool {
+    let arrow = next_token_lex(plan.items, lex) ?? return false
+    if !lex_is_punct(plan.items, arrow, blood.Punct.FatArrow) { return false }
+    let q = next_token_lex(plan.items, arrow) ?? return false
+    lex_is_punct(plan.items, q, blood.Punct.Question)
 }
 
 /// The `_ => ?` catch arm is not stored in `SurfaceArm`; break before its top-level wildcard.
@@ -169,7 +193,7 @@ priv fn mark_pass_on_arm(mut plan: LayoutPlan, span: blood.TextSpan) {
     while lex < close_lex {
         match lex_tok(plan.items, lex) {
             Option.Some(kind) => match kind {
-                blood.Tok.Keyword { k } => if k is blood.Keyword.Wild && depth == 0u64 {
+                blood.Tok.Keyword { k } => if k is blood.Keyword.Wild && depth == 0u64 && is_pass_on_at(plan, lex) {
                     plan.break_before[lex] = 1u8
                     break
                 },
@@ -186,7 +210,12 @@ priv fn mark_pass_on_arm(mut plan: LayoutPlan, span: blood.TextSpan) {
     }
 }
 
-priv fn mark_simple_arms(mut plan: LayoutPlan, surface: blood.Surface, span: blood.TextSpan, arms: Vec<blood.SurfaceExprId>) {
+priv fn mark_simple_arms(
+    mut plan: LayoutPlan,
+    surface: blood.Surface,
+    span: blood.TextSpan,
+    arms: Vec<blood.SurfaceExprId>,
+) {
     mark_trailing_block(mut plan, span)
     for id in arms {
         let sp = expr_span(surface, id)
@@ -278,6 +307,281 @@ priv fn mark_call_type_args(mut plan: LayoutPlan, surface: blood.Surface, args: 
     mark_angle_range(mut plan, open_ord)
 }
 
+/// Whether the token starting at `at` was preceded by a source line break.
+priv fn lex_starts_newline(plan: LayoutPlan, at: u32) -> bool {
+    let ord = tok_exact(plan.toks, at) ?? return false
+    let lex = plan.toks.lex[ord]
+    plan.items[lex].newline
+}
+
+/// Whether any token lies between byte offsets `lo` and `hi` with a top-level comma token.
+priv fn tokens_have_comma(plan: LayoutPlan, lo: u32, hi: u32) -> bool {
+    if lo >= hi { return false }
+    let start = tok_first_at_or_after(plan.toks, lo) ?? return false
+    let count = tok_count(plan.toks)
+    let ord = start
+    while ord < count && plan.toks.starts[ord] < hi {
+        let lex = plan.toks.lex[ord]
+        if lex_is_punct(plan.items, lex, blood.Punct.Comma) { return true }
+        ord = ord + 1u64
+    }
+    false
+}
+
+/// Mark a delimited list as a multi-line block when one of its item gaps is a comma-less break.
+priv fn mark_delimited_items(
+    mut plan: LayoutPlan,
+    open_lex: u64,
+    close_lex: u64,
+    spans: Vec<blood.TextSpan>,
+) {
+    if spans.len() < 2u64 { return }
+    let want = close_lex.to_u32()
+    if plan.pair[open_lex] != want { return }
+    let triggered = false
+    for i in 1..spans.len() {
+        let prev = spans[i - 1u64]
+        let cur = spans[i]
+        if cur.lo <= prev.hi { continue }
+        if !lex_starts_newline(plan, cur.lo) { continue }
+        if tokens_have_comma(plan, prev.hi, cur.lo) { continue }
+        mark_break_at(mut plan, cur.lo)
+        triggered = true
+    }
+    if triggered {
+        plan.block_open[open_lex] = 1u8
+        plan.block_close[close_lex] = 1u8
+    }
+}
+
+/// Binder-aware start offset of one call/argument item.
+priv fn arg_item_span(
+    plan: LayoutPlan,
+    surface: blood.Surface,
+    arg: blood.SurfaceArg,
+) -> blood.TextSpan {
+    let sp = expr_span(surface, arg.value)
+    let is_binder = arg.binder is blood.Binder.Mut || arg.binder is blood.Binder.Move
+    if !is_binder { return sp }
+    let ord = tok_exact(plan.toks, sp.lo) ?? return sp
+    let prev = tok_prev(ord) ?? return sp
+    let lex = plan.toks.lex[prev]
+    let ok = match lex_tok(plan.items, lex) {
+        Option.Some(kind) => match kind {
+            blood.Tok.Keyword { k } => (arg.binder is blood.Binder.Mut && k is blood.Keyword.Mut)
+                || (arg.binder is blood.Binder.Move && k is blood.Keyword.Move),
+            _ => false,
+        },
+        Option.None => false,
+    }
+    if ok { blood.TextSpan { lo: plan.toks.starts[prev], hi: sp.hi } } else { sp }
+}
+
+priv fn mark_call_args(
+    mut plan: LayoutPlan,
+    surface: blood.Surface,
+    args: Vec<blood.SurfaceArg>,
+) {
+    if args.len() < 2u64 { return }
+    let spans: Vec<blood.TextSpan> = []
+    for arg in args { spans.push(arg_item_span(plan, surface, arg)) }
+    let first_ord = tok_exact(plan.toks, spans[0].lo) ?? return
+    let prev_ord = tok_prev(first_ord) ?? return
+    let open_lex = plan.toks.lex[prev_ord]
+    if !lex_is_punct(plan.items, open_lex, blood.Punct.LParen) { return }
+    let close_raw = plan.pair[open_lex]
+    if close_raw == NO_INDEX { return }
+    let close_lex = close_raw.to_u64()
+    let inside: Vec<blood.TextSpan> = []
+    let open_end = plan.items[open_lex].span.hi
+    let close_start = plan.items[close_lex].span.lo
+    for sp in spans {
+        if sp.lo >= open_end && sp.hi <= close_start { inside.push(sp) }
+    }
+    mark_delimited_items(mut plan, open_lex, close_lex, inside)
+}
+
+priv fn mark_expr_items(
+    mut plan: LayoutPlan,
+    span: blood.TextSpan,
+    open_p: blood.Punct,
+    close_p: blood.Punct,
+    spans: Vec<blood.TextSpan>,
+) {
+    let open_ord = tok_exact(plan.toks, span.lo) ?? return
+    let open_lex = plan.toks.lex[open_ord]
+    if !lex_is_punct(plan.items, open_lex, open_p) { return }
+    let close_ord = tok_ending(plan.toks, span.hi) ?? return
+    let close_lex = plan.toks.lex[close_ord]
+    if !lex_is_punct(plan.items, close_lex, close_p) { return }
+    mark_delimited_items(mut plan, open_lex, close_lex, spans)
+}
+
+priv fn expr_item_spans(
+    surface: blood.Surface,
+    items: Vec<blood.SurfaceExprId>,
+) -> Vec<blood.TextSpan> {
+    let out: Vec<blood.TextSpan> = []
+    for id in items { out.push(expr_span(surface, id)) }
+    out
+}
+
+priv fn construct_item_spans(
+    plan: LayoutPlan,
+    surface: blood.Surface,
+    fields: Vec<blood.SurfaceExprField>,
+) -> Vec<blood.TextSpan> {
+    let out: Vec<blood.TextSpan> = []
+    for field in fields {
+        let vsp = expr_span(surface, field.value)
+        let start = vsp.lo
+        if !field.shorthand {
+            let vord = tok_exact(plan.toks, vsp.lo) ?? 0u64
+            if vord >= 2u64 {
+                let colon_lex = plan.toks.lex[vord - 1u64]
+                if lex_is_punct(plan.items, colon_lex, blood.Punct.Colon) {
+                    let name_ord = vord - 2u64
+                    start = plan.toks.starts[name_ord]
+                }
+            }
+        }
+        out.push(blood.TextSpan { lo: start, hi: vsp.hi })
+    }
+    out
+}
+
+priv fn mark_construct_items(
+    mut plan: LayoutPlan,
+    surface: blood.Surface,
+    span: blood.TextSpan,
+    fields: Vec<blood.SurfaceExprField>,
+) {
+    if fields.len() < 2u64 { return }
+    let close_ord = tok_ending(plan.toks, span.hi) ?? return
+    let close_lex = plan.toks.lex[close_ord]
+    if !lex_is_punct(plan.items, close_lex, blood.Punct.RBrace) { return }
+    let open_raw = plan.pair[close_lex]
+    if open_raw == NO_INDEX { return }
+    let open_lex = open_raw.to_u64()
+    let spans = construct_item_spans(plan, surface, fields)
+    mark_delimited_items(mut plan, open_lex, close_lex, spans)
+}
+
+priv fn mark_param_items(mut plan: LayoutPlan, params: Vec<blood.SurfaceParam>) {
+    if params.len() < 2u64 { return }
+    let first_ord = tok_exact(plan.toks, params[0].span.lo) ?? return
+    let prev_ord = tok_prev(first_ord) ?? return
+    let open_lex = plan.toks.lex[prev_ord]
+    if !lex_is_punct(plan.items, open_lex, blood.Punct.LParen) { return }
+    let close_raw = plan.pair[open_lex]
+    if close_raw == NO_INDEX { return }
+    let close_lex = close_raw.to_u64()
+    let spans: Vec<blood.TextSpan> = []
+    for p in params { spans.push(p.span) }
+    mark_delimited_items(mut plan, open_lex, close_lex, spans)
+}
+
+priv fn mark_field_items(
+    mut plan: LayoutPlan,
+    fields: Vec<blood.SurfaceField>,
+    item_span: blood.TextSpan,
+) {
+    if fields.len() < 2u64 { return }
+    let close_ord = tok_ending(plan.toks, item_span.hi) ?? return
+    let close_lex = plan.toks.lex[close_ord]
+    if !lex_is_punct(plan.items, close_lex, blood.Punct.RBrace) { return }
+    let open_raw = plan.pair[close_lex]
+    if open_raw == NO_INDEX { return }
+    let open_lex = open_raw.to_u64()
+    let spans: Vec<blood.TextSpan> = []
+    for f in fields { spans.push(f.span) }
+    mark_delimited_items(mut plan, open_lex, close_lex, spans)
+}
+
+priv fn mark_variant_fields(mut plan: LayoutPlan, variants: Vec<blood.SurfaceVariant>) {
+    for variant in variants {
+        if variant.fields.len() < 2u64 { continue }
+        let close_ord = tok_ending(plan.toks, variant.span.hi) ?? continue
+        let close_lex = plan.toks.lex[close_ord]
+        let is_rb = lex_is_punct(plan.items, close_lex, blood.Punct.RBrace)
+        let is_rp = lex_is_punct(plan.items, close_lex, blood.Punct.RParen)
+        if !is_rb && !is_rp { continue }
+        let open_raw = plan.pair[close_lex]
+        if open_raw == NO_INDEX { continue }
+        let open_lex = open_raw.to_u64()
+        let spans: Vec<blood.TextSpan> = []
+        for f in variant.fields { spans.push(f.span) }
+        mark_delimited_items(mut plan, open_lex, close_lex, spans)
+    }
+}
+
+priv fn mark_ident_in_span(mut plan: LayoutPlan, span: blood.TextSpan, name: str) {
+    if name == "" { return }
+    let start = tok_first_at_or_after(plan.toks, span.lo) ?? return
+    let count = tok_count(plan.toks)
+    let ord = start
+    while ord < count && plan.toks.starts[ord] < span.hi {
+        let lex = plan.toks.lex[ord]
+        if plan.items[lex].text == name { plan.path_head[lex] = 1u8 }
+        ord = ord + 1u64
+    }
+}
+
+priv fn mark_name_span(mut plan: LayoutPlan, span: blood.TextSpan) {
+    if span.hi <= span.lo { return }
+    let start = tok_first_at_or_after(plan.toks, span.lo) ?? return
+    let count = tok_count(plan.toks)
+    let ord = start
+    while ord < count && plan.toks.starts[ord] < span.hi {
+        let lex = plan.toks.lex[ord]
+        plan.path_head[lex] = 1u8
+        ord = ord + 1u64
+    }
+}
+
+priv fn prev_token_lex(items: Vec<blood.FormatLexItem>, lex: u64) -> Option<u64> {
+    if lex == 0u64 { return Option<u64>.None }
+    let i = lex
+    while i > 0u64 {
+        i = i - 1u64
+        match items[i].kind {
+            blood.FormatLexItemKind.Token { .. } => return Option.Some(i),
+            blood.FormatLexItemKind.LineComment => (),
+            blood.FormatLexItemKind.DocComment => (),
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn keyword_kind(kind: blood.Tok) -> bool {
+    match kind {
+        blood.Tok.Keyword { .. } => true,
+        blood.Tok.ExprHead { .. } => true,
+        blood.Tok.Context { .. } => true,
+        blood.Tok.TypeHead { .. } => true,
+        _ => false,
+    }
+}
+
+/// Keep a source line break before `.member` when the receiver is a keyword-kind Path name,
+/// so flattening cannot turn it into a prefix expression head.
+priv fn mark_newline_leading_dots(mut plan: LayoutPlan) {
+    for lex in 0..plan.items.len() {
+        if !plan.items[lex].newline { continue }
+        if !lex_is_punct(plan.items, lex, blood.Punct.Dot) { continue }
+        match prev_token_lex(plan.items, lex) {
+            Option.Some(prev) => {
+                if plan.path_head[prev] == 0u8 { continue }
+                match lex_tok(plan.items, prev) {
+                    Option.Some(kind) => if keyword_kind(kind) { plan.break_before[lex] = 1u8 },
+                    Option.None => (),
+                }
+            }
+            Option.None => (),
+        }
+    }
+}
+
 priv fn annotate(mut plan: LayoutPlan, surface: blood.Surface) {
     // Expression structure: blocks, statement chains, arms, unary operators, closures.
     for i in 0..surface.exprs.len() {
@@ -301,8 +605,10 @@ priv fn annotate(mut plan: LayoutPlan, surface: blood.Surface) {
             blood.SurfaceExprKind.LetPat { body, .. } => mark_body_break(mut plan, surface, body),
             blood.SurfaceExprKind.Defer { body, .. } => mark_body_break(mut plan, surface, body),
             blood.SurfaceExprKind.Errdefer { body, .. } => mark_body_break(mut plan, surface, body),
-            blood.SurfaceExprKind.Match { arms, .. } => mark_arm_list(mut plan, surface, e.span, arms, false),
-            blood.SurfaceExprKind.Try { arms, pass_on, .. } => mark_arm_list(mut plan, surface, e.span, arms, pass_on),
+            blood.SurfaceExprKind.Match { arms, .. } =>
+                mark_arm_list(mut plan, surface, e.span, arms, false),
+            blood.SurfaceExprKind.Try { arms, pass_on, .. } =>
+                mark_arm_list(mut plan, surface, e.span, arms, pass_on),
             blood.SurfaceExprKind.All { arms } => mark_simple_arms(mut plan, surface, e.span, arms),
             blood.SurfaceExprKind.Race { arms, .. } => mark_simple_arms(mut plan, surface, e.span, arms),
             blood.SurfaceExprKind.Path { .. } => mark_path_head(mut plan, e.span.lo),
@@ -312,9 +618,35 @@ priv fn annotate(mut plan: LayoutPlan, surface: blood.Surface) {
                 mark_closure_pipes(mut plan, surface, e.span, body)
                 let _ = params
             }
-            blood.SurfaceExprKind.Call { type_args, .. } => mark_call_type_args(mut plan, surface, type_args),
-            blood.SurfaceExprKind.DotCall { type_args, .. } => mark_call_type_args(mut plan, surface, type_args),
+            blood.SurfaceExprKind.Call { type_args, args, .. } => {
+                mark_call_type_args(mut plan, surface, type_args)
+                mark_call_args(mut plan, surface, args)
+            }
+            blood.SurfaceExprKind.DotCall { type_args, args, .. } => {
+                mark_call_type_args(mut plan, surface, type_args)
+                mark_call_args(mut plan, surface, args)
+            }
             blood.SurfaceExprKind.Applied { type_args, .. } => mark_call_type_args(mut plan, surface, type_args),
+            blood.SurfaceExprKind.Tuple { items } => {
+                let spans = expr_item_spans(surface, items)
+                mark_expr_items(mut plan, e.span, blood.Punct.LParen, blood.Punct.RParen, spans)
+            }
+            blood.SurfaceExprKind.List { items } => {
+                let spans = expr_item_spans(surface, items)
+                mark_expr_items(mut plan, e.span, blood.Punct.LBracket, blood.Punct.RBracket, spans)
+            }
+            blood.SurfaceExprKind.Construct { fields, .. } => mark_construct_items(mut plan, surface, e.span, fields),
+            blood.SurfaceExprKind.Provide { items, .. } => mark_call_args(mut plan, surface, items),
+            _ => (),
+        }
+    }
+    // Pattern path heads are names for spacing before `(` or `.` too.
+    for i in 0..surface.pats.len() {
+        let p = surface.pats[i]
+        match p.kind {
+            blood.SurfacePatKind.Name { .. } => mark_path_head(mut plan, p.span.lo),
+            blood.SurfacePatKind.Variant { .. } => mark_path_head(mut plan, p.span.lo),
+            blood.SurfacePatKind.QuoteVariant { .. } => mark_path_head(mut plan, p.span.lo),
             _ => (),
         }
     }
@@ -330,15 +662,29 @@ priv fn annotate(mut plan: LayoutPlan, surface: blood.Surface) {
     for i in 0..surface.items.len() { annotate_item(mut plan, surface.items[i]) }
     for i in 0..surface.members.len() { annotate_item(mut plan, surface.members[i]) }
     for i in 0..surface.scopes.len() { mark_break_at(mut plan, surface.scopes[i].span.lo) }
+    mark_newline_leading_dots(mut plan)
 }
 
 priv fn annotate_item(mut plan: LayoutPlan, item: blood.SurfaceItem) {
     mark_break_at(mut plan, item.span.lo)
+    mark_name_span(mut plan, item.name_span)
     mark_generic_list(mut plan, item.generics)
     for attr in item.attrs { mark_attr_layout(mut plan, attr.span) }
     match item.kind {
-        blood.SurfaceItemKind.Fn { generics, .. } => mark_generic_list(mut plan, generics),
-        blood.SurfaceItemKind.Sig { generics, .. } => mark_generic_list(mut plan, generics),
+        blood.SurfaceItemKind.Fn { generics, params, .. } => {
+            mark_generic_list(mut plan, generics)
+            mark_param_items(mut plan, params)
+            for p in params { mark_ident_in_span(mut plan, p.span, p.name) }
+        }
+        blood.SurfaceItemKind.Sig { generics, params, .. } => {
+            mark_generic_list(mut plan, generics)
+            mark_param_items(mut plan, params)
+            for p in params { mark_ident_in_span(mut plan, p.span, p.name) }
+        }
+        blood.SurfaceItemKind.Test { params, .. } => {
+            mark_param_items(mut plan, params)
+            for p in params { mark_ident_in_span(mut plan, p.span, p.name) }
+        }
         blood.SurfaceItemKind.Trait { generics, .. } => {
             mark_generic_list(mut plan, generics)
             mark_trailing_block(mut plan, item.span)
@@ -349,17 +695,53 @@ priv fn annotate_item(mut plan: LayoutPlan, item: blood.SurfaceItem) {
         }
         blood.SurfaceItemKind.DerivedImpl { generics, .. } => mark_generic_list(mut plan, generics),
         blood.SurfaceItemKind.Service { .. } => mark_trailing_block(mut plan, item.span),
-        blood.SurfaceItemKind.Layer { forward, .. } => {
+        blood.SurfaceItemKind.Layer { params, forward, .. } => {
+            mark_param_items(mut plan, params)
+            for p in params { mark_ident_in_span(mut plan, p.span, p.name) }
             mark_trailing_block(mut plan, item.span)
             match forward {
                 Option.Some(sp) => mark_break_at(mut plan, sp.lo),
                 Option.None => (),
             }
         }
-        blood.SurfaceItemKind.Enum { .. } => (),
-        blood.SurfaceItemKind.Struct { .. } => (),
+        blood.SurfaceItemKind.Enum { variants } => {
+            let spans: Vec<blood.TextSpan> = []
+            for v in variants {
+                spans.push(v.span)
+                mark_ident_in_span(mut plan, v.span, v.name)
+                for f in v.fields { mark_ident_in_span(mut plan, f.span, f.name) }
+            }
+            mark_field_items_variants(mut plan, variants, spans, item.span)
+        }
+        blood.SurfaceItemKind.Struct { fields } => {
+            mark_field_items(mut plan, fields, item.span)
+            for f in fields { mark_ident_in_span(mut plan, f.span, f.name) }
+        }
         _ => (),
     }
+}
+
+priv fn mark_field_items_variants(
+    mut plan: LayoutPlan,
+    variants: Vec<blood.SurfaceVariant>,
+    spans: Vec<blood.TextSpan>,
+    item_span: blood.TextSpan,
+) {
+    if spans.len() >= 2u64 {
+        match tok_ending(plan.toks, item_span.hi) {
+            Option.Some(close_ord) => {
+                let close_lex = plan.toks.lex[close_ord]
+                if lex_is_punct(plan.items, close_lex, blood.Punct.RBrace) {
+                    let open_raw = plan.pair[close_lex]
+                    if open_raw != NO_INDEX {
+                        mark_delimited_items(mut plan, open_raw.to_u64(), close_lex, spans)
+                    }
+                }
+            }
+            Option.None => (),
+        }
+    }
+    mark_variant_fields(mut plan, variants)
 }
 
 /// Attributes attached to a declaration take their own line directly above it.
@@ -372,7 +754,12 @@ priv fn mark_attr_layout(mut plan: LayoutPlan, span: blood.TextSpan) {
 }
 
 /// `|x: T|` closure pipes: no space inside the parameter list.
-priv fn mark_closure_pipes(mut plan: LayoutPlan, surface: blood.Surface, span: blood.TextSpan, body: blood.SurfaceExprId) {
+priv fn mark_closure_pipes(
+    mut plan: LayoutPlan,
+    surface: blood.Surface,
+    span: blood.TextSpan,
+    body: blood.SurfaceExprId,
+) {
     let start_ord = tok_exact(plan.toks, span.lo) ?? return
     let start_lex = plan.toks.lex[start_ord]
     if !lex_is_punct(plan.items, start_lex, blood.Punct.Pipe) { return }

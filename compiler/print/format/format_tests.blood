@@ -114,6 +114,27 @@ test "format source keeps newline-sensitive constructs parse-equivalent" {
     }
 }
 
+test "format source keeps keyword-kind names and members tight" {
+    let src = "fn f(x:u64)->u64{x.default()\nx.all()\nx.copy()\nf.view()\nbuf.len()\nbuf[0]\nview[0]\nfrom.display_safe()\nfor i in buf..n{1}\nassert .Some(1)\nx}"
+    let want = "fn f(x: u64) -> u64 {\n    x.default()\n    x.all()\n    x.copy()\n    f.view()\n    buf.len()\n    buf[0]\n    view[0]\n    from.display_safe()\n    for i in buf..n {\n        1\n    }\n    assert .Some(1)\n    x\n}\n"
+    assert fmt(src) == want
+}
+
+test "format source preserves comma-less newline list items and flattens other delimiters" {
+    let src = "fn f() {\n    g(\n        a\n        -1\n    )\n    h(\n        x,\n        y\n    )\n    let t = (p,\n        q)\n}\n"
+    let want = "fn f() {\n    g(\n        a\n        -1\n    )\n    h(x, y)\n    let t = (p, q)\n}\n"
+    assert fmt(src) == want
+}
+
+test "format source lays out scopes, members, closures, and control blocks" {
+    assert fmt("namespace a.b;\nfn f(){}\nnamespace c.d;\nfn g(){}\n") == "namespace a.b;\nfn f() {}\nnamespace c.d;\nfn g() {}\n"
+    assert fmt("trait T{fn a(x:u64)->u64\nfn b()}\nimpl T for S{fn a(x:u64)->u64{x}}\nservice S{fn op(x:u64)->u64}\nlayer L:S{let k:u64=0\nfn op(x:u64)->u64{x}\n..}") == "trait T {\n    fn a(x: u64) -> u64\n    fn b()\n}\nimpl T for S {\n    fn a(x: u64) -> u64 {\n        x\n    }\n}\nservice S {\n    fn op(x: u64) -> u64\n}\nlayer L: S {\n    let k: u64 = 0\n    fn op(x: u64) -> u64 {\n        x\n    }\n    ..\n}\n"
+    assert fmt("fn f() {\n    let g = |x: u64| { x + 1 }\n    for i in 0..n { g(i) }\n    while ok { tick() }\n    defer close()\n    provide { A } { 1 }\n}\n") == "fn f() {\n    let g = |x: u64| {\n        x + 1\n    }\n    for i in 0..n {\n        g(i)\n    }\n    while ok {\n        tick()\n    }\n    defer close()\n    provide { A } {\n        1\n    }\n}\n"
+    assert fmt("fn f() {\n    try { g()? } catch { E.A => 1, _ => ? }\n}\n") == "fn f() {\n    try {\n        g()?\n    } catch {\n        E.A => 1,\n        _ => ?\n    }\n}\n"
+    assert fmt("fn f() {\n    let x = 1\n\n    let y = 2\n\n    y\n}\n") == "fn f() {\n    let x = 1\n\n    let y = 2\n\n    y\n}\n"
+    assert fmt("fn f() { // c\n\n    1\n}\n") == "fn f() { // c\n    1\n}\n"
+}
+
 test "format source is idempotent and preserves tokens" {
     for src: str in [
         "fn  f( a:u64,b:u64)->u64{let x=a+b\nx}",
@@ -132,6 +153,13 @@ test "format source is idempotent and preserves tokens" {
         "fn f() {\n    let t = (x,)\n    t\n}\n",
         "fn f() {\n    g(a, b,)\n}\n",
         "fn f() {\n    g(\n        a\n        -1\n    )\n}\n",
+        "fn f() {\n    assert .Some(1) == x\n}\n",
+        "fn f() -> u64 {\n    assert\n        .foo\n}\n",
+        "fn f() -> u64 {\n    x\n        .foo()\n}\n",
+        "fn f() -> i64 {\n    g()\n    -2\n}\n",
+        "fn f() {\n    let g = || {}\n}\n",
+        "fn f(x:u64)->u64{x.default()\nx.all()\nx.copy()\nf.view()\nbuf.len()\nbuf[0]\nview[0]\nfrom.display_safe()\nfor i in buf..n{1}\nassert .Some(1)\nx}",
+        "fn f() {\n    g(\n        a\n        -1\n    )\n    h(\n        x,\n        y\n    )\n    let t = (p,\n        q)\n}\n",
     ] {
         let once = fmt(src)
         assert fmt(once) == once

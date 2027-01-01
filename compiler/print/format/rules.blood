@@ -10,6 +10,7 @@ priv struct DocBuild {
     priv line_open: bool,
     priv after_comment: bool,
     priv pending_open: bool,
+    priv open_line: bool,
     priv prev_tok: Option<u64>,
 }
 
@@ -44,26 +45,42 @@ priv fn tok_value_end(kind: blood.Tok) -> bool {
     }
 }
 
-/// Kind of the previous significant token before `lex`, skipping comments.
-priv fn prev_token_kind(items: Vec<blood.FormatLexItem>, lex: u64) -> Option<blood.Tok> {
-    if lex == 0u64 { return Option<blood.Tok>.None }
+/// Lex index of the previous significant token before `lex`, skipping comments.
+priv fn prev_sig_lex(items: Vec<blood.FormatLexItem>, lex: u64) -> Option<u64> {
+    if lex == 0u64 { return Option<u64>.None }
     let i = lex
     while i > 0u64 {
         i = i - 1u64
         match items[i].kind {
-            blood.FormatLexItemKind.Token { kind } => return Option.Some(kind),
+            blood.FormatLexItemKind.Token { .. } => return Option.Some(i),
             blood.FormatLexItemKind.LineComment => (),
             blood.FormatLexItemKind.DocComment => (),
         }
     }
-    Option<blood.Tok>.None
+    Option<u64>.None
+}
+
+/// Whether a token names a value in this role: a parsed Path head, or a member after `.`.
+priv fn token_is_value_name(plan: LayoutPlan, lex: u64) -> bool {
+    if plan.path_head[lex] != 0u8 { return true }
+    match prev_sig_lex(plan.items, lex) {
+        Option.Some(prev) => match lex_tok(plan.items, prev) {
+            Option.Some(kind) => punct_eq(kind, blood.Punct.Dot),
+            Option.None => false,
+        },
+        Option.None => false,
+    }
 }
 
 /// Whether a `?` token is a prefix type relaxation (`?Discard`) rather than postfix try (`x?`).
 priv fn question_is_prefix(plan: LayoutPlan, q_lex: u64) -> bool {
-    match prev_token_kind(plan.items, q_lex) {
-        Option.Some(prev) => !tok_value_end(prev) && !punct_eq(prev, blood.Punct.Gt)
-            && !punct_eq(prev, blood.Punct.Shr),
+    match prev_sig_lex(plan.items, q_lex) {
+        Option.Some(prev) => {
+            let prev_kind = lex_tok(plan.items, prev) ?? return true
+            let is_value = tok_value_end(prev_kind) || punct_eq(prev_kind, blood.Punct.Gt)
+                || punct_eq(prev_kind, blood.Punct.Shr) || token_is_value_name(plan, prev)
+            !is_value
+        }
         Option.None => true,
     }
 }
@@ -79,6 +96,7 @@ priv fn needs_space(plan: LayoutPlan, prev_lex: u64, cur_lex: u64) -> bool {
     let prev_generic_open = prev_generic
         && (punct_eq(prev_kind, blood.Punct.Lt) || punct_eq(prev_kind, blood.Punct.Shl))
     let prev_value_end = tok_value_end(prev_kind) || prev_generic_close
+        || token_is_value_name(plan, prev_lex)
     let prev_pipe_close = plan.pipe_close[prev_lex] != 0u8
 
     // Angle brackets already classified as generic are tight on both sides.
@@ -126,17 +144,7 @@ priv fn needs_space(plan: LayoutPlan, prev_lex: u64, cur_lex: u64) -> bool {
     }
     // Member access vs leading-dot variants.
     if punct_eq(cur_kind, blood.Punct.Dot) {
-        if prev_value_end || prev_pipe_close { return false }
-        let prev_head = match prev_kind {
-            blood.Tok.ExprHead { .. } => true,
-            _ => false,
-        }
-        if prev_head {
-            // `assert`/`fail`/`try` parsed as a path keeps its attached member dot; parsed as a prefix
-            // expression head, a following dot is a separate leading-dot variant operand.
-            return plan.path_head[prev_lex] == 0u8
-        }
-        return true
+        return !(prev_value_end || prev_pipe_close)
     }
     if punct_eq(cur_kind, blood.Punct.Question) {
         if prev_value_end || prev_pipe_close { return false }
@@ -187,7 +195,6 @@ priv fn process_lex(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
         suppress_blank = true
     }
     if !trailing && plan.break_before[lex] != 0u8 { need_break = true }
-    if plan.preserve_newlines && item.newline && !trailing { need_break = true }
     if b.pending_open {
         if trailing {
             b.pending_open = false
@@ -198,6 +205,10 @@ priv fn process_lex(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
         }
     }
     if is_comment && !trailing { need_break = true }
+    if b.open_line && need_break {
+        suppress_blank = true
+        b.open_line = false
+    }
     if need_break && b.line_open {
         let blank = item.blank_before && !suppress_blank
         if blank {
@@ -234,7 +245,15 @@ priv fn process_lex(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
     if plan.block_open[lex] != 0u8 {
         b.frames.push(Frame { parts: [] })
         b.pending_open = true
+        b.open_line = true
     }
+}
+
+/// Whether the verbatim header carries a `#!` shebang after an optional UTF-8 BOM.
+priv fn header_has_shebang(header: str) -> bool {
+    let start: u64 = if header.len >= 3u64 && header.byte(0u64) == 0xEFu8
+        && header.byte(1u64) == 0xBBu8 && header.byte(2u64) == 0xBFu8 { 3u64 } else { 0u64 }
+    header.len >= start + 2u64 && header.byte(start) == 35u8 && header.byte(start + 1u64) == 33u8
 }
 
 /// Build the full layout document: verbatim header (when any), canonical items, one final break.
@@ -251,11 +270,12 @@ priv fn layout_doc(header: str, plan: LayoutPlan) -> Doc {
         line_open: false,
         after_comment: false,
         pending_open: false,
+        open_line: false,
         prev_tok: Option<u64>.None,
     }
     if header.len > 0u64 {
         push_part(mut b, Doc.text(header))
-        if header.contains("#!") {
+        if header_has_shebang(header) {
             push_part(mut b, Doc.line(.Hard))
         }
         b.line_open = false
