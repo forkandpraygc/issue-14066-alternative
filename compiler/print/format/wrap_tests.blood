@@ -101,6 +101,77 @@ test "wrap preserves comments and unbreakable tokens in lists" {
     assert wrap_fmt(many_src) == many_want
 }
 
+test "wrap regression: match and closure statements keep tail on its own line" {
+    let m_src = "fn f() {\n    match x { _ => 1 }\n    2\n}\n"
+    let m_want = "fn f() {\n    match x {\n        _ => 1\n    }\n    2\n}\n"
+    assert wrap_fmt(m_src) == m_want
+    let c_src = "fn f() {\n    v.row(gap: 8) { x => x }\n    2\n}\n"
+    let c_want = "fn f() {\n    v.row(gap: 8) {\n        x => x\n    }\n    2\n}\n"
+    assert wrap_fmt(c_src) == c_want
+}
+
+test "wrap regression: comment before body brace stays parseable" {
+    let src = "fn f() -> u64 // note\n{\n    1\n}\n"
+    assert wrap_fmt(src) == src
+    let clause_src = "fn f() -> u64 // note\n    fails { E }\n{\n    1\n}\n"
+    let clause_want = "fn f() -> u64 // note\n    fails { E } {\n    1\n}\n"
+    assert wrap_fmt(clause_src) == clause_want
+}
+
+test "wrap regression: return closure type with fails is not a clause" {
+    let src = "fn f(first_parameter: u64, second_parameter: u64, third_parameter: u64, fourth_parameter: u64) -> |u64| -> u64 fails E {\n    g\n}\n"
+    let want = "fn f(\n    first_parameter: u64,\n    second_parameter: u64,\n    third_parameter: u64,\n    fourth_parameter: u64\n) -> | u64 | -> u64 fails E {\n    g\n}\n"
+    assert wrap_fmt(src) == want
+}
+
+test "wrap regression: layer rows, bundles, and let patterns" {
+    let layer_src = "layer L: S needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net } fails { FirstVeryLongError, SecondVeryLongError } {\n    ..\n}\n"
+    let layer_want = "layer L: S needs {\n    std.sys.Fs,\n    std.sys.Env,\n    std.sys.Stdio,\n    std.sys.Process,\n    std.sys.Clock,\n    std.sys.Net\n} fails { FirstVeryLongError, SecondVeryLongError } {\n    ..\n}\n"
+    assert wrap_fmt(layer_src) == layer_want
+    let bundle_src = "bundle B = { first.very.long.layer.name.One, second.very.long.layer.name.Two, third.very.long.layer.name.Three }\n"
+    let bundle_want = "bundle B = {\n    first.very.long.layer.name.One,\n    second.very.long.layer.name.Two,\n    third.very.long.layer.name.Three\n}\n"
+    assert wrap_fmt(bundle_src) == bundle_want
+    let letpat_src = "fn f() {\n    let .Some(value) = first_long_field_name || second_long_field_name || third_long_field_name || fourth_name else { return }\n}\n"
+    let letpat_want = "fn f() {\n    let .Some(value) =\n        first_long_field_name || second_long_field_name || third_long_field_name || fourth_name else {\n        return\n    }\n}\n"
+    assert wrap_fmt(letpat_src) == letpat_want
+}
+
+test "wrap regression: contracts break as signature clauses" {
+    let src = "fn f(first_parameter: u64, second_parameter: u64, third_parameter: u64) -> u64 requires first_condition && second_condition ensures { r => r > 0 } {\n    1\n}\n"
+    let want = "fn f(\n    first_parameter: u64,\n    second_parameter: u64,\n    third_parameter: u64\n) -> u64\n    requires first_condition && second_condition\n    ensures {\n        r => r > 0\n    } {\n    1\n}\n"
+    assert wrap_fmt(src) == want
+    assert wrap_fmt("fn f() -> u64 requires x > 0 {\n    x\n}\n") == "fn f() -> u64 requires x > 0 {\n    x\n}\n"
+}
+
+test "wrap regression: delimited literals, fields, patterns, generics, and provide" {
+    let list_src = "fn f() {\n    let xs = [first_long_element_name, second_long_element_name, third_long_element_name, fourth_long_element_name]\n}\n"
+    let list_want = "fn f() {\n    let xs =\n        [\n            first_long_element_name,\n            second_long_element_name,\n            third_long_element_name,\n            fourth_long_element_name\n        ]\n}\n"
+    assert wrap_fmt(list_src) == list_want
+    let tuple_src = "fn f() {\n    let t = (first_long_element_name, second_long_element_name, third_long_element_name, fourth_long_element_name)\n}\n"
+    let tuple_want = "fn f() {\n    let t =\n        (\n            first_long_element_name,\n            second_long_element_name,\n            third_long_element_name,\n            fourth_long_element_name\n        )\n}\n"
+    assert wrap_fmt(tuple_src) == tuple_want
+    let struct_src = "pub struct S { first_very_long_field_name: u64, second_very_long_field_name: u64, third_very_long_field_name: u64 }\n"
+    let struct_want = "pub struct S {\n    first_very_long_field_name: u64,\n    second_very_long_field_name: u64,\n    third_very_long_field_name: u64\n}\n"
+    assert wrap_fmt(struct_src) == struct_want
+    let enum_src = "pub enum E { FirstVeryLongVariantName, SecondVeryLongVariantName, ThirdVeryLongVariantName, FourthVeryLongVariantName }\n"
+    let enum_want = "pub enum E {\n    FirstVeryLongVariantName,\n    SecondVeryLongVariantName,\n    ThirdVeryLongVariantName,\n    FourthVeryLongVariantName\n}\n"
+    assert wrap_fmt(enum_src) == enum_want
+    let pat_src = "fn f() {\n    match x {\n        S { first_very_long_field_name, second_very_long_field_name, third_very_long_field_name, fourth_very_long_field_name } => 1\n    }\n}\n"
+    let pat_want = "fn f() {\n    match x {\n        S {\n            first_very_long_field_name,\n            second_very_long_field_name,\n            third_very_long_field_name,\n            fourth_very_long_field_name\n        } => 1\n    }\n}\n"
+    assert wrap_fmt(pat_src) == pat_want
+    let gen_src = "fn f() {\n    let m: Map<FirstVeryLongTypeName, SecondVeryLongTypeName, ThirdVeryLongTypeName, FourthVeryLongTypeName> = x\n}\n"
+    let gen_want = "fn f() {\n    let m: Map<\n        FirstVeryLongTypeName,\n        SecondVeryLongTypeName,\n        ThirdVeryLongTypeName,\n        FourthVeryLongTypeName\n    > = x\n}\n"
+    assert wrap_fmt(gen_src) == gen_want
+    let prov_src = "fn f() {\n    provide { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Terminal } {\n        1\n    }\n}\n"
+    let prov_want = "fn f() {\n    provide {\n        std.sys.Fs,\n        std.sys.Env,\n        std.sys.Stdio,\n        std.sys.Process,\n        std.sys.Clock,\n        std.sys.Net,\n        std.sys.Terminal\n    } {\n        1\n    }\n}\n"
+    assert wrap_fmt(prov_src) == prov_want
+}
+
+test "wrap regression: compound assignments keep operators tight" {
+    let src = "fn f() {\n    let i = 0\n    i += 1\n    i *= 2\n    i <<= 1\n}\n"
+    assert wrap_fmt(src) == src
+}
+
 test "wrap is idempotent" {
     let err = pad_name("E", 84u64)
     let first_err = pad_name("F", 44u64)

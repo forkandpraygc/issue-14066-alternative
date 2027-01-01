@@ -27,6 +27,16 @@ priv fn punct_eq(kind: blood.Tok, want: blood.Punct) -> bool {
     }
 }
 
+priv fn compound_lhs_punct(kind: blood.Tok) -> bool {
+    match kind {
+        blood.Tok.Punct { p } => p is blood.Punct.Plus || p is blood.Punct.Minus
+            || p is blood.Punct.Star || p is blood.Punct.Slash || p is blood.Punct.Percent
+            || p is blood.Punct.Amp || p is blood.Punct.Pipe || p is blood.Punct.Caret
+            || p is blood.Punct.Shl || p is blood.Punct.Shr,
+        _ => false,
+    }
+}
+
 priv fn tok_value_word(kind: blood.Tok) -> bool {
     match kind {
         blood.Tok.Word => true,
@@ -155,6 +165,12 @@ priv fn needs_space(plan: LayoutPlan, prev_lex: u64, cur_lex: u64) -> bool {
     if punct_eq(cur_kind, blood.Punct.Question) {
         if prev_value_end || prev_pipe_close { return false }
         return true
+    }
+    // Touching compound assignment operators (`+=`, `*=`, `>>=`) stay one token group.
+    if punct_eq(cur_kind, blood.Punct.Assign)
+        && compound_lhs_punct(prev_kind)
+        && plan.items[prev_lex].span.hi == plan.items[cur_lex].span.lo {
+        return false
     }
     // Binary and assignment/arrow operators.
     let cur_binary = match cur_kind {
@@ -298,14 +314,29 @@ priv fn after_token(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
 }
 
 /// Handle a signature body `{`: place it inside the signature group's fit decision, close the
-/// signature, then open the mandatory multiline body frame when the body is non-empty.
+/// signature, then open the mandatory multiline body frame when the body is non-empty. A
+/// trailing line comment before the brace forces it onto its own line after the comment.
 priv fn process_body_brace(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
     let item = plan.items[lex]
-    close_clauses_frame(mut b)
-    let brace_doc = Doc.group([Doc.line(.Space), Doc.text(item.text)])
-    let last = b.frames.len() - 1u64
-    b.frames[last].parts.push(brace_doc)
+    let force_line = b.after_comment || plan.break_before[lex] != 0u8
+    if force_line {
+        b.after_comment = false
+        b.pending_open = false
+        close_clauses_frame(mut b)
+        if b.line_open {
+            push_part(mut b, Doc.line(.Hard))
+            b.line_open = false
+        }
+        let last = b.frames.len() - 1u64
+        b.frames[last].parts.push(Doc.text(item.text))
+    } else {
+        close_clauses_frame(mut b)
+        let brace_doc = Doc.group([Doc.line(.Space), Doc.text(item.text)])
+        let last = b.frames.len() - 1u64
+        b.frames[last].parts.push(brace_doc)
+    }
     b.line_open = true
+    b.after_comment = false
     b.prev_tok = Option.Some(lex)
     close_sig_frame(mut b)
     if plan.block_open[lex] != 0u8 {
@@ -339,7 +370,9 @@ priv fn process_comma(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
     let close_lex = b.frames[last].close_lex
     match comma_next_lex(plan, lex) {
         Option.Some(next) => {
-            if next == close_lex { return }
+            if next == close_lex || plan.group_close[next] != 0u8 || plan.sig_params_close[next] != 0u8 {
+                return
+            }
             let next_item = plan.items[next]
             if is_comment_item(next_item) && is_line_comment(next_item) && !next_item.newline {
                 return
@@ -359,6 +392,8 @@ priv fn process_lex(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
     let is_group_close = plan.group_close[lex] != 0u8
     let is_params_close = plan.sig_params_close[lex] != 0u8
     let is_body_brace = plan.sig_body_open[lex] != 0u8
+    let is_clause_early = plan.sig_clause[lex] != 0u8
+    let comment_before_clause = is_clause_early && b.after_comment
 
     if is_block_close { pop_block_frame(mut b) }
 
@@ -386,7 +421,7 @@ priv fn process_lex(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
     let need_break = false
     let suppress_blank = false
     if b.after_comment {
-        need_break = true
+        if !comment_before_clause { need_break = true }
         b.after_comment = false
     }
     if is_block_close {
@@ -442,13 +477,14 @@ priv fn process_lex(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
         push_frame(mut b, FrameKind.Sig, 0u64)
     }
     if is_clause {
+        let line_kind = if comment_before_clause { LineKind.Hard } else { LineKind.Space }
         let last = b.frames.len() - 1u64
         if b.frames[last].kind == FrameKind.SigClauses {
-            b.frames[last].parts.push(Doc.line(.Space))
+            b.frames[last].parts.push(Doc.line(line_kind))
         } else {
             push_frame(mut b, FrameKind.SigClauses, 0u64)
             let top = b.frames.len() - 1u64
-            b.frames[top].parts.push(Doc.line(.Space))
+            b.frames[top].parts.push(Doc.line(line_kind))
         }
         b.line_open = false
         b.prev_tok = Option.None

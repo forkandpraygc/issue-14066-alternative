@@ -398,10 +398,8 @@ priv fn mark_angle_group_at(mut plan: LayoutPlan, open_ord: u64) {
                     break
                 } else if p is blood.Punct.Gt {
                     let top = stack.pop() ?? break
-                    if top != ord {
-                        let top_lex = plan.toks.lex[top]
-                        mark_angle_pair(mut plan, top_lex, lex)
-                    }
+                    let top_lex = plan.toks.lex[top]
+                    mark_angle_pair(mut plan, top_lex, lex)
                     if stack.len() == 0u64 { break }
                 }
             }
@@ -666,18 +664,24 @@ priv fn keyword_kind(kind: blood.Tok) -> bool {
     }
 }
 
-/// Whether tokens between a block's `{` and its tail contain a brace-closure `=>` header, whose
-/// body expression stays on the header line (`{ x => x }`).
-priv fn block_tail_after_closure_arrow(plan: LayoutPlan, block_span: blood.TextSpan, tail_lo: u32) -> bool {
-    let start = tok_first_at_or_after(plan.toks, block_span.lo) ?? return false
-    let count = tok_count(plan.toks)
-    let ord = start
-    while ord < count && plan.toks.starts[ord] < tail_lo {
-        let lex = plan.toks.lex[ord]
-        if lex_is_punct(plan.items, lex, blood.Punct.FatArrow) { return true }
-        ord = ord + 1u64
+/// Flags each expression-arena Block that is the body of a brace closure (`{ x => x }`), whose
+/// tail expression stays on the closure header arrow's line.
+priv fn closure_brace_blocks(surface: blood.Surface) -> Vec<u8> {
+    let flags = zero_flags(surface.exprs.len())
+    for i in 0..surface.exprs.len() {
+        let e = surface.exprs[i]
+        match e.kind {
+            blood.SurfaceExprKind.Closure { body, .. } => {
+                let bsp = expr_span(surface, body)
+                if bsp.lo == e.span.lo && bsp.hi > bsp.lo {
+                    let idx = body.index()
+                    if idx < flags.len() { flags[idx] = 1u8 }
+                }
+            }
+            _ => (),
+        }
     }
-    false
+    flags
 }
 
 /// Mark all non-punctuation tokens in a dotted namespace/type name span as path heads so
@@ -742,6 +746,26 @@ priv fn mark_type_arg_angles(
     let open_lex = plan.toks.lex[open_ord]
     if !lex_is_punct(plan.items, open_lex, blood.Punct.Lt) { return }
     mark_angle_group_at(mut plan, open_ord)
+}
+
+/// Mark a function type's parameter list `fn(A, B) -> R` as a fitting group.
+priv fn mark_type_fn_params(mut plan: LayoutPlan, span: blood.TextSpan) {
+    let start = tok_first_at_or_after(plan.toks, span.lo) ?? return
+    let last = tok_last_before(plan.toks, span.hi) ?? return
+    let count = tok_count(plan.toks)
+    let ord = start
+    while ord <= last && ord < count {
+        let lex = plan.toks.lex[ord]
+        if lex_is_punct(plan.items, lex, blood.Punct.LParen) {
+            let close_raw = plan.pair[lex]
+            if close_raw != NO_INDEX {
+                let close_lex = close_raw.to_u64()
+                if close_lex > lex + 1u64 { mark_group_pair(mut plan, lex, close_lex) }
+                return
+            }
+        }
+        ord = ord + 1u64
+    }
 }
 
 /// Keep a source line break before `.member` when the receiver is a keyword-kind Path name,
@@ -836,6 +860,180 @@ priv fn signature_params_open(
     Option.None
 }
 
+/// Mark `needs`/`fails` clause keywords and brace rows in a signature/layer header. Only
+/// top-level keywords matching the parsed row shapes are considered; nested groups, from
+/// clauses, and condition expressions are skipped by balanced-delimiter jumps.
+priv fn mark_clause_rows(
+    mut plan: LayoutPlan,
+    surface: blood.Surface,
+    start_ord: u64,
+    end_ord: u64,
+    needs_row: Option<Vec<blood.SurfaceTyId>>,
+    fails_row: blood.FailsRow,
+    mark_lines: bool,
+) {
+    let wants_needs0 = match needs_row {
+        Option.Some(_) => true,
+        Option.None => false,
+    };
+    let wants_fails0 = match fails_row {
+        blood.FailsRow.None => false,
+        _ => true,
+    };
+    let needs_spans = match needs_row {
+        Option.Some(ids) => type_spans(surface, ids),
+        Option.None => [],
+    };
+    let fails_spans = match fails_row {
+        blood.FailsRow.Declared { errors } => type_spans(surface, errors),
+        blood.FailsRow.Forwarded { errors } => type_spans(surface, errors),
+        blood.FailsRow.None => [],
+    };
+    let wants_needs = wants_needs0
+    let wants_fails = wants_fails0
+    let needs_brace: Option<(u64, u64)> = Option.None
+    let fails_brace: Option<(u64, u64)> = Option.None
+    let ord = start_ord
+    while ord < end_ord {
+        let lex = plan.toks.lex[ord]
+        let step: u64 = 1u64
+        match lex_punct(plan.items, lex) {
+            Option.Some(p) => {
+                if p is blood.Punct.LParen || p is blood.Punct.LBracket || p is blood.Punct.LBrace {
+                    let close_raw = plan.pair[lex]
+                    if close_raw != NO_INDEX {
+                        let close_lex = close_raw.to_u64()
+                        match ord_of_lex(plan, close_lex) {
+                            Option.Some(close_ord) => if close_ord >= ord {
+                                step = close_ord - ord + 1u64
+                            },
+                            Option.None => (),
+                        }
+                    }
+                }
+            }
+            Option.None => (),
+        }
+        if step == 1u64 {
+            let is_needs = match lex_tok(plan.items, lex) {
+                Option.Some(kind) => kind is blood.Tok.Context { k: blood.ContextWord.Needs },
+                Option.None => false,
+            };
+            let is_fails = match lex_tok(plan.items, lex) {
+                Option.Some(kind) => kind is blood.Tok.Context { k: blood.ContextWord.Fails },
+                Option.None => false,
+            };
+            if is_needs && wants_needs {
+                let next_ord = ord + 1u64
+                if next_ord < end_ord && lex_is_punct(plan.items, plan.toks.lex[next_ord], blood.Punct.LBrace) {
+                    if mark_lines { plan.sig_clause[lex] = 1u8 }
+                    let brace_lex = plan.toks.lex[next_ord]
+                    let close_raw = plan.pair[brace_lex]
+                    if close_raw != NO_INDEX {
+                        let close_lex = close_raw.to_u64()
+                        if close_lex > brace_lex + 1u64 { mark_group_pair(mut plan, brace_lex, close_lex) }
+                        needs_brace = Option.Some((brace_lex, close_lex))
+                        match ord_of_lex(plan, close_lex) {
+                            Option.Some(close_ord) => if close_ord >= ord {
+                                step = close_ord - ord + 1u64
+                            },
+                            Option.None => (),
+                        }
+                    }
+                    wants_needs = false
+                }
+            }
+            if step == 1u64 && is_fails && wants_fails {
+                let next_ord = ord + 1u64
+                if next_ord < end_ord {
+                    let next_lex = plan.toks.lex[next_ord]
+                    if lex_is_punct(plan.items, next_lex, blood.Punct.LBrace) {
+                        if mark_lines { plan.sig_clause[lex] = 1u8 }
+                        let close_raw = plan.pair[next_lex]
+                        if close_raw != NO_INDEX {
+                            let close_lex = close_raw.to_u64()
+                            if close_lex > next_lex + 1u64 { mark_group_pair(mut plan, next_lex, close_lex) }
+                            fails_brace = Option.Some((next_lex, close_lex))
+                            match ord_of_lex(plan, close_lex) {
+                                Option.Some(close_ord) => if close_ord >= ord {
+                                    step = close_ord - ord + 1u64
+                                },
+                                Option.None => (),
+                            }
+                        }
+                        wants_fails = false
+                    } else if plan.items[next_lex].text == "E" {
+                        if mark_lines { plan.sig_clause[lex] = 1u8 }
+                        wants_fails = false
+                        step = 2u64
+                    }
+                }
+            }
+        }
+        ord = ord + step
+    }
+    match needs_brace {
+        Option.Some((open, close)) => mark_delimited_items(mut plan, open, close, needs_spans),
+        Option.None => (),
+    }
+    match fails_brace {
+        Option.Some((open, close)) => mark_delimited_items(mut plan, open, close, fails_spans),
+        Option.None => (),
+    }
+}
+
+/// Mark each `requires`/`ensures` keyword directly before its condition expression as a
+/// signature clause line; the condition's own groups/blocks handle its internal layout.
+priv fn mark_contract_clauses(
+    mut plan: LayoutPlan,
+    surface: blood.Surface,
+    contracts: Vec<blood.SurfaceContract>,
+) {
+    for c in contracts {
+        let sp = expr_span(surface, c.cond)
+        if sp.hi > sp.lo {
+            match tok_exact(plan.toks, sp.lo) {
+                Option.Some(first) => match tok_prev(first) {
+                    Option.Some(kw_ord) => {
+                        let kw_lex = plan.toks.lex[kw_ord]
+                        let is_kw = match lex_tok(plan.items, kw_lex) {
+                            Option.Some(kind) => kind is blood.Tok.Keyword { k: blood.Keyword.Requires }
+                                || kind is blood.Tok.Keyword { k: blood.Keyword.Ensures },
+                            Option.None => false,
+                        };
+                        if is_kw { plan.sig_clause[kw_lex] = 1u8 }
+                    }
+                    Option.None => (),
+                },
+                Option.None => (),
+            }
+        }
+    }
+}
+
+/// Mark a `bundle Name = { A, B }` item list as a fitting brace group.
+priv fn mark_bundle(
+    mut plan: LayoutPlan,
+    surface: blood.Surface,
+    span: blood.TextSpan,
+    items: Vec<blood.SurfaceTyId>,
+) {
+    if items.len() == 0u64 { return }
+    let last = tok_last_before(plan.toks, span.hi) ?? return
+    let last_lex0 = plan.toks.lex[last]
+    let close_ord = if lex_is_punct(plan.items, last_lex0, blood.Punct.Semi) {
+        tok_prev(last) ?? return
+    } else { last }
+    let close_lex = plan.toks.lex[close_ord]
+    if !lex_is_punct(plan.items, close_lex, blood.Punct.RBrace) { return }
+    let open_raw = plan.pair[close_lex]
+    if open_raw == NO_INDEX { return }
+    let open_lex = open_raw.to_u64()
+    if close_lex > open_lex + 1u64 { mark_group_pair(mut plan, open_lex, close_lex) }
+    let spans = type_spans(surface, items)
+    mark_delimited_items(mut plan, open_lex, close_lex, spans)
+}
+
 /// Mark one fn/sig header for fitting groups: outer signature group, parameter list, clause
 /// lines, and clause-row brace groups.
 priv fn mark_signature(
@@ -845,6 +1043,7 @@ priv fn mark_signature(
     span: blood.TextSpan,
     name_span: blood.TextSpan,
     params: Vec<blood.SurfaceParam>,
+    ret: Option<blood.SurfaceTyId>,
     body: Option<blood.SurfaceExprId>,
     needs_row: Option<Vec<blood.SurfaceTyId>>,
     fails_row: blood.FailsRow,
@@ -898,62 +1097,22 @@ priv fn mark_signature(
         Option.None => Option.None,
     };
 
-    let scan_start = match close_ord_opt {
+    let after_params = match close_ord_opt {
         Option.Some(ord) => ord + 1u64,
         Option.None => start_ord + 1u64,
     };
-    let needs_spans = match needs_row {
-        Option.Some(ids) => type_spans(surface, ids),
-        Option.None => [],
-    };
-    let fails_spans = match fails_row {
-        blood.FailsRow.Declared { errors } => type_spans(surface, errors),
-        blood.FailsRow.Forwarded { errors } => type_spans(surface, errors),
-        blood.FailsRow.None => [],
-    };
-    let needs_brace: Option<(u64, u64)> = Option.None
-    let fails_brace: Option<(u64, u64)> = Option.None
-    let ord = scan_start
-    while ord < end_ord {
-        let lex = plan.toks.lex[ord]
-        let is_needs = match lex_tok(plan.items, lex) {
-            Option.Some(kind) => kind is blood.Tok.Context { k: blood.ContextWord.Needs },
-            Option.None => false,
-        };
-        let is_fails = match lex_tok(plan.items, lex) {
-            Option.Some(kind) => kind is blood.Tok.Context { k: blood.ContextWord.Fails },
-            Option.None => false,
-        };
-        if is_needs || is_fails {
-            plan.sig_clause[lex] = 1u8
-            let next_ord = ord + 1u64
-            if next_ord < end_ord {
-                let brace_lex = plan.toks.lex[next_ord]
-                if lex_is_punct(plan.items, brace_lex, blood.Punct.LBrace) {
-                    let close_raw = plan.pair[brace_lex]
-                    if close_raw != NO_INDEX {
-                        let close_lex = close_raw.to_u64()
-                        if close_lex > brace_lex + 1u64 {
-                            mark_group_pair(mut plan, brace_lex, close_lex)
-                        }
-                        if is_needs {
-                            needs_brace = Option.Some((brace_lex, close_lex))
-                        } else {
-                            fails_brace = Option.Some((brace_lex, close_lex))
-                        }
-                    }
-                }
+    let scan_start = match ret {
+        Option.Some(id) => {
+            let rsp = surface.types[id.index()].span
+            match tok_last_before(plan.toks, rsp.hi) {
+                Option.Some(ord) => ord + 1u64,
+                Option.None => after_params,
             }
         }
-        ord = ord + 1u64
-    }
-    match needs_brace {
-        Option.Some((open, close)) => mark_delimited_items(mut plan, open, close, needs_spans),
-        Option.None => (),
-    }
-    match fails_brace {
-        Option.Some((open, close)) => mark_delimited_items(mut plan, open, close, fails_spans),
-        Option.None => (),
+        Option.None => after_params,
+    };
+    if scan_start < end_ord {
+        mark_clause_rows(mut plan, surface, scan_start, end_ord, needs_row, fails_row, true)
     }
 }
 
@@ -1036,11 +1195,21 @@ priv fn mark_field_assignments(mut plan: LayoutPlan, surface: blood.Surface, fie
     }
 }
 
-/// Mark assignment break points in expressions, consts, layer lets, and field defaults.
+priv fn mark_param_defaults(mut plan: LayoutPlan, surface: blood.Surface, params: Vec<blood.SurfaceParam>) {
+    for p in params {
+        match p.default {
+            Option.Some(value) => mark_assign_value(mut plan, surface, value),
+            Option.None => (),
+        }
+    }
+}
+
+/// Mark assignment break points in expressions, consts, layer lets, field/default params.
 priv fn mark_assignments(mut plan: LayoutPlan, surface: blood.Surface) {
     for i in 0..surface.exprs.len() {
         match surface.exprs[i].kind {
             blood.SurfaceExprKind.Let { value, .. } => mark_assign_value(mut plan, surface, value),
+            blood.SurfaceExprKind.LetPat { value, .. } => mark_assign_value(mut plan, surface, value),
             blood.SurfaceExprKind.Assign { place, value } => mark_assign_expr(mut plan, surface, place, value),
             _ => (),
         }
@@ -1053,12 +1222,18 @@ priv fn mark_assignments(mut plan: LayoutPlan, surface: blood.Surface) {
             blood.SurfaceItemKind.Enum { variants } => {
                 for v in variants { mark_field_assignments(mut plan, surface, v.fields) }
             }
+            blood.SurfaceItemKind.Fn { params, .. } => mark_param_defaults(mut plan, surface, params),
+            blood.SurfaceItemKind.Sig { params, .. } => mark_param_defaults(mut plan, surface, params),
+            blood.SurfaceItemKind.Test { params, .. } => mark_param_defaults(mut plan, surface, params),
+            blood.SurfaceItemKind.Layer { params, .. } => mark_param_defaults(mut plan, surface, params),
             _ => (),
         }
     }
     for i in 0..surface.members.len() {
         match surface.members[i].kind {
             blood.SurfaceItemKind.LayerLet { value, .. } => mark_assign_value(mut plan, surface, value),
+            blood.SurfaceItemKind.Fn { params, .. } => mark_param_defaults(mut plan, surface, params),
+            blood.SurfaceItemKind.Sig { params, .. } => mark_param_defaults(mut plan, surface, params),
             _ => (),
         }
     }
@@ -1066,6 +1241,7 @@ priv fn mark_assignments(mut plan: LayoutPlan, surface: blood.Surface) {
 
 priv fn annotate(mut plan: LayoutPlan, surface: blood.Surface) {
     // Expression structure: blocks, statement chains, arms, unary operators, closures.
+    let brace_closure_blocks = closure_brace_blocks(surface)
     for i in 0..surface.exprs.len() {
         let e = surface.exprs[i]
         match e.kind {
@@ -1078,8 +1254,7 @@ priv fn annotate(mut plan: LayoutPlan, surface: blood.Surface) {
                 match tail {
                     Option.Some(t) => {
                         let sp = expr_span(surface, t)
-                        if sp.lo > e.span.lo && sp.hi > sp.lo
-                            && !block_tail_after_closure_arrow(plan, e.span, sp.lo) {
+                        if sp.lo > e.span.lo && sp.hi > sp.lo && brace_closure_blocks[i] == 0u8 {
                             mark_break_at(mut plan, sp.lo)
                         }
                     }
@@ -1156,6 +1331,12 @@ priv fn annotate(mut plan: LayoutPlan, surface: blood.Surface) {
                 mark_angles_in_span(mut plan, ty.span)
                 mark_type_arg_angles(mut plan, surface, args)
             },
+            blood.SurfaceTypeKind.Tuple { items } => {
+                if items.len() > 0u64 { mark_span_group(mut plan, ty.span, blood.Punct.LParen, blood.Punct.RParen) }
+            }
+            blood.SurfaceTypeKind.Fn { params, .. } => {
+                if params.len() > 0u64 { mark_type_fn_params(mut plan, ty.span) }
+            }
             _ => (),
         }
     }
@@ -1183,15 +1364,17 @@ priv fn annotate_item(mut plan: LayoutPlan, surface: blood.Surface, item: blood.
     mark_generic_list(mut plan, item.generics)
     for attr in item.attrs { mark_attr_layout(mut plan, attr.span) }
     match item.kind {
-        blood.SurfaceItemKind.Fn { generics, params, needs_row, fails_row, body, .. } => {
+        blood.SurfaceItemKind.Fn { generics, params, ret, needs_row, fails_row, body, .. } => {
             mark_generic_list(mut plan, generics)
             for p in params { mark_ident_in_span(mut plan, p.span, p.name) }
-            mark_signature(mut plan, surface, head, span, name_span, params, Option.Some(body), needs_row, fails_row)
+            mark_signature(mut plan, surface, head, span, name_span, params, ret, Option.Some(body), needs_row, fails_row)
+            mark_contract_clauses(mut plan, surface, item.contracts)
         }
-        blood.SurfaceItemKind.Sig { generics, params, needs_row, fails_row, .. } => {
+        blood.SurfaceItemKind.Sig { generics, params, ret, needs_row, fails_row, .. } => {
             mark_generic_list(mut plan, generics)
             for p in params { mark_ident_in_span(mut plan, p.span, p.name) }
-            mark_signature(mut plan, surface, head, span, name_span, params, Option.None, needs_row, fails_row)
+            mark_signature(mut plan, surface, head, span, name_span, params, ret, Option.None, needs_row, fails_row)
+            mark_contract_clauses(mut plan, surface, item.contracts)
         }
         blood.SurfaceItemKind.Test { params, .. } => {
             mark_param_items(mut plan, params, true)
@@ -1207,7 +1390,7 @@ priv fn annotate_item(mut plan: LayoutPlan, surface: blood.Surface, item: blood.
         }
         blood.SurfaceItemKind.DerivedImpl { generics, .. } => mark_generic_list(mut plan, generics),
         blood.SurfaceItemKind.Service { .. } => mark_trailing_block(mut plan, item.span),
-        blood.SurfaceItemKind.Layer { params, forward, .. } => {
+        blood.SurfaceItemKind.Layer { params, needs_row, fails_row, forward, .. } => {
             mark_param_items(mut plan, params, true)
             for p in params { mark_ident_in_span(mut plan, p.span, p.name) }
             mark_trailing_block(mut plan, item.span)
@@ -1215,7 +1398,30 @@ priv fn annotate_item(mut plan: LayoutPlan, surface: blood.Surface, item: blood.
                 Option.Some(sp) => mark_break_at(mut plan, sp.lo),
                 Option.None => (),
             }
+            let start_ord = match tok_exact(plan.toks, head) {
+                Option.Some(ord) => ord,
+                Option.None => tok_first_at_or_after(plan.toks, span.lo) ?? 0u64,
+            };
+            let scan_end = match tok_last_before(plan.toks, span.hi) {
+                Option.Some(last_ord) => {
+                    let last_lex = plan.toks.lex[last_ord]
+                    if plan.block_close[last_lex] != 0u8 {
+                        match plan.pair[last_lex] {
+                            v if v == NO_INDEX => last_ord,
+                            v => match ord_of_lex(plan, v.to_u64()) {
+                                Option.Some(open_ord) => open_ord,
+                                Option.None => last_ord,
+                            },
+                        }
+                    } else { last_ord }
+                }
+                Option.None => start_ord,
+            };
+            if start_ord < scan_end {
+                mark_clause_rows(mut plan, surface, start_ord, scan_end, needs_row, fails_row, false)
+            }
         }
+        blood.SurfaceItemKind.Bundle { items } => mark_bundle(mut plan, surface, span, items),
         blood.SurfaceItemKind.Enum { variants } => {
             let spans: Vec<blood.TextSpan> = []
             for v in variants {
