@@ -22,7 +22,7 @@ pub fn verify_candidate(src: str, candidate: str) -> Option<FormatRefusal> {
     let cand_lex = try { blood.lex_format(candidate)? } catch {
         blood.Rejected { diags } => return Option.Some(FormatRefusal.LexError { at: first_diag_at(diags) })
     }
-    if !same_lex_items(src_lex.items, cand_lex.items) {
+    if src_lex.header != cand_lex.header || !same_lex_items(src_lex.items, cand_lex.items) {
         return Option.Some(FormatRefusal.TokensChanged)
     }
     let src_surface = try { blood.parse(src)? } catch {

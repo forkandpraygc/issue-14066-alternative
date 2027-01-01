@@ -55,3 +55,11 @@ test "verify structural comparison rejects a moved doc anchor" {
     let pair = Compare { a: sa, b: sb, a_tokens: token_starts(la), b_tokens: token_starts(lb) }
     assert !same_surface(pair)
 }
+
+test "verify rejects a changed verbatim header" {
+    let src = "#!/usr/bin/env blood\nfn f() {}\n"
+    assert verify_candidate(src, "fn f() {}\n") is Option.Some(FormatRefusal.TokensChanged)
+    assert verify_candidate(src, "#!/usr/bin/env blood2\nfn f() {}\n") is Option.Some(FormatRefusal.TokensChanged)
+    let bom = "\u{feff}fn f() {}\n"
+    assert verify_candidate(bom, "fn f() {}\n") is Option.Some(FormatRefusal.TokensChanged)
+}

@@ -203,7 +203,35 @@ test "format source is idempotent and preserves tokens" {
 
 test "format source wraps a bodyless signature forwarding fails" {
     let src = "impl T for S {\n    fn run(callback: |u64| -> u64 fails E, very_long_first_parameter_name: u64, very_long_second_parameter_name: u64) -> u64 fails E\n}\n"
-    let want = "impl T for S {\n    fn run(\n        callback: | u64 | -> u64 fails E,\n        very_long_first_parameter_name: u64,\n        very_long_second_parameter_name: u64\n    ) -> u64\n        fails E\n}\n"
+    let want = "impl T for S {\n    fn run(\n        callback: |u64| -> u64 fails E,\n        very_long_first_parameter_name: u64,\n        very_long_second_parameter_name: u64\n    ) -> u64\n        fails E\n}\n"
     assert fmt(src) == want
     assert fmt(want) == want
+}
+
+test "format source keeps simd and buf type arguments tight" {
+    let src = "fn f(v: simd<u8, 32>, b: buf<u8>, m: Vec<simd<u8, 32>>) -> buf<simd<u8, 32>> {\n    b\n}\n"
+    assert fmt(src) == src
+    let spaced = "fn f(v: simd < u8, 32 >, b: buf < u8 >, m: Vec<simd < u8, 32 >>) -> buf < simd < u8, 32 >> {\n    b\n}\n"
+    assert fmt(spaced) == src
+}
+
+test "format source keeps closure type pipes tight" {
+    let src = "fn f(cb: |u64| -> u64) -> |u64| -> u64 {\n    cb\n}\n"
+    assert fmt(src) == src
+    let spaced = "fn f(cb: | u64 | -> u64) -> | u64 | -> u64 {\n    cb\n}\n"
+    assert fmt(spaced) == src
+    let empty_pipe = "fn f() -> | | -> u64 {\n    g\n}\n"
+    assert fmt(empty_pipe) == empty_pipe
+    let no_params = "fn f() -> || -> u64 {\n    g\n}\n"
+    assert fmt(no_params) == no_params
+}
+
+test "format source keeps negative literal patterns tight" {
+    let match_src = "fn f(x: i64) -> i64 {\n    match x {\n        -1 => 0,\n        _ => 1,\n    }\n}\n"
+    assert fmt(match_src) == match_src
+    let spaced = "fn f(x: i64) -> i64 {\n    match x {\n        - 1 => 0,\n        _ => 1,\n    }\n}\n"
+    assert fmt(spaced) == match_src
+    let let_src = "fn f(x: i64) -> i64 {\n    let -1 = x else { return 0 }\n    1\n}\n"
+    let let_want = "fn f(x: i64) -> i64 {\n    let -1 = x else {\n        return 0\n    }\n    1\n}\n"
+    assert fmt(let_src) == let_want
 }

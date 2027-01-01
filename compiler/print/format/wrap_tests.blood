@@ -126,7 +126,7 @@ test "wrap regression: comment before body brace stays parseable" {
 
 test "wrap regression: return closure type with fails is not a clause" {
     let src = "fn f(first_parameter: u64, second_parameter: u64, third_parameter: u64, fourth_parameter: u64) -> |u64| -> u64 fails E {\n    g\n}\n"
-    let want = "fn f(\n    first_parameter: u64,\n    second_parameter: u64,\n    third_parameter: u64,\n    fourth_parameter: u64\n) -> | u64 | -> u64 fails E {\n    g\n}\n"
+    let want = "fn f(\n    first_parameter: u64,\n    second_parameter: u64,\n    third_parameter: u64,\n    fourth_parameter: u64\n) -> |u64| -> u64 fails E {\n    g\n}\n"
     assert wrap_fmt(src) == want
 }
 
@@ -205,4 +205,26 @@ test "wrap is idempotent" {
         let once = wrap_fmt(src)
         assert wrap_fmt(once) == once
     }
+}
+
+test "wrap keeps long closure type parameter lists grouped" {
+    let src = "fn f() -> |FirstVeryLongTypeName, SecondVeryLongTypeName, ThirdVeryLongTypeName, FourthVeryLongTypeName| -> u64 {\n    g\n}\n"
+    let want = "fn f() -> |\n    FirstVeryLongTypeName,\n    SecondVeryLongTypeName,\n    ThirdVeryLongTypeName,\n    FourthVeryLongTypeName\n| -> u64 {\n    g\n}\n"
+    assert wrap_fmt(src) == want
+    assert wrap_fmt(want) == want
+    let cb_src = "fn f(cb: |FirstVeryLongTypeName, SecondVeryLongTypeName, ThirdVeryLongTypeName, FourthVeryLongTypeName| -> u64) {\n    cb\n}\n"
+    let cb_want = "fn f(\n    cb: |\n        FirstVeryLongTypeName,\n        SecondVeryLongTypeName,\n        ThirdVeryLongTypeName,\n        FourthVeryLongTypeName\n    | -> u64\n) {\n    cb\n}\n"
+    assert wrap_fmt(cb_src) == cb_want
+    assert wrap_fmt(cb_want) == cb_want
+}
+
+test "wrap groups simd and buf type argument lists" {
+    let src = "fn f() {\n    let m: Map<simd<u8, 32>, buf<FirstVeryLongTypeName>, simd<u32, 64>, FourthVeryLongTypeNameExceedingLimit> = x\n}\n"
+    let want = "fn f() {\n    let m: Map<\n        simd<u8, 32>,\n        buf<FirstVeryLongTypeName>,\n        simd<u32, 64>,\n        FourthVeryLongTypeNameExceedingLimit\n    > = x\n}\n"
+    assert wrap_fmt(src) == want
+    assert wrap_fmt(want) == want
+    let buf_src = "fn f() {\n    let b: buf<FirstVeryLongTypeNameForABufferThatPushesTheSingleArgumentLineOverTheColumnLimitIndeed> = x\n}\n"
+    let buf_want = "fn f() {\n    let b: buf<\n        FirstVeryLongTypeNameForABufferThatPushesTheSingleArgumentLineOverTheColumnLimitIndeed\n    > = x\n}\n"
+    assert wrap_fmt(buf_src) == buf_want
+    assert wrap_fmt(buf_want) == buf_want
 }

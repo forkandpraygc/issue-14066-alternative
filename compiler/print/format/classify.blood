@@ -423,7 +423,8 @@ priv fn mark_angle_pair(mut plan: LayoutPlan, open_lex: u64, close_lex: u64) {
     plan.group_close[close_lex] = 1u8
 }
 
-/// Mark generic list `<...>` starting at token ordinal `open_ord`.
+/// Mark generic list `<...>` starting at token ordinal `open_ord` as tight generic angles and a
+/// fitting group (shared by generic params, call/type arguments, and `simd`/`buf` heads).
 priv fn mark_generic_angle_list(mut plan: LayoutPlan, open_ord: u64) {
     let open_lex = plan.toks.lex[open_ord]
     if !lex_is_punct(plan.items, open_lex, blood.Punct.Lt) { return }
@@ -773,7 +774,71 @@ priv fn mark_type_arg_angles(
     let open_ord = tok_prev(first_ord) ?? return
     let open_lex = plan.toks.lex[open_ord]
     if !lex_is_punct(plan.items, open_lex, blood.Punct.Lt) { return }
-    mark_angle_group_at(mut plan, open_ord)
+    mark_generic_angle_list(mut plan, open_ord)
+}
+
+/// Mark the first `<...>` list after a type head (`simd<...>`, `buf<...>`) as generic and
+/// group its argument list.
+priv fn mark_type_head_angles(mut plan: LayoutPlan, span: blood.TextSpan) {
+    let start = tok_first_at_or_after(plan.toks, span.lo) ?? return
+    let last = tok_last_before(plan.toks, span.hi) ?? return
+    let count = tok_count(plan.toks)
+    let ord = start
+    while ord <= last && ord < count {
+        let lex = plan.toks.lex[ord]
+        if lex_is_punct(plan.items, lex, blood.Punct.Lt) {
+            mark_generic_angle_list(mut plan, ord)
+            return
+        }
+        ord = ord + 1u64
+    }
+}
+
+/// Mark a pipe-delimited closure type `|A, B| -> R` as a tight fitting group.
+priv fn mark_closure_type_pipes(
+    mut plan: LayoutPlan,
+    surface: blood.Surface,
+    span: blood.TextSpan,
+    params: Vec<blood.SurfaceTypeArg>,
+) {
+    let start_ord = tok_exact(plan.toks, span.lo) ?? return
+    let start_lex = plan.toks.lex[start_ord]
+    if !lex_is_punct(plan.items, start_lex, blood.Punct.Pipe) { return }
+    let search_ord = if params.len() > 0u64 {
+        let last_arg = params[params.len() - 1u64]
+        let last_hi = surface.types[last_arg.ty.index()].span.hi
+        tok_first_at_or_after(plan.toks, last_hi) ?? return
+    } else {
+        start_ord + 1u64
+    }
+    let count = tok_count(plan.toks)
+    let ord = search_ord
+    while ord < count && plan.toks.starts[ord] < span.hi {
+        let lex = plan.toks.lex[ord]
+        if lex_is_punct(plan.items, lex, blood.Punct.Pipe) {
+            if lex > start_lex + 1u64 {
+                plan.pipe_open[start_lex] = 1u8
+                plan.pipe_close[lex] = 1u8
+                plan.pair[start_lex] = lex.to_u32()
+                plan.pair[lex] = start_lex.to_u32()
+                plan.group_open[start_lex] = 1u8
+                plan.group_close[lex] = 1u8
+            }
+            return
+        }
+        ord = ord + 1u64
+    }
+}
+
+/// Mark a closure type's parenthesized parameter list `(A, B) -> R` as a fitting group.
+priv fn mark_closure_type_parens(mut plan: LayoutPlan, span: blood.TextSpan) {
+    let start_ord = tok_exact(plan.toks, span.lo) ?? return
+    let start_lex = plan.toks.lex[start_ord]
+    if !lex_is_punct(plan.items, start_lex, blood.Punct.LParen) { return }
+    let close_raw = plan.pair[start_lex]
+    if close_raw == NO_INDEX { return }
+    let close_lex = close_raw.to_u64()
+    if close_lex > start_lex + 1u64 { mark_group_pair(mut plan, start_lex, close_lex) }
 }
 
 /// Mark a function type's parameter list `fn(A, B) -> R` as a fitting group.
@@ -1613,6 +1678,7 @@ priv fn annotate(mut plan: LayoutPlan, surface: blood.Surface) {
                 mark_path_head(mut plan, p.span.lo)
                 mark_pattern_variant(mut plan, p.span)
             }
+            blood.SurfacePatKind.Lit { .. } => mark_unary_start(mut plan, p.span.lo),
             blood.SurfacePatKind.Tuple { items } => {
                 if items.len() > 0u64 {
                     mark_span_group(mut plan, p.span, blood.Punct.LParen, blood.Punct.RParen)
@@ -1635,6 +1701,12 @@ priv fn annotate(mut plan: LayoutPlan, surface: blood.Surface) {
             }
             blood.SurfaceTypeKind.Fn { params, .. } => {
                 if params.len() > 0u64 { mark_type_fn_params(mut plan, ty.span) }
+            }
+            blood.SurfaceTypeKind.Simd { .. } | blood.SurfaceTypeKind.Buf { .. } =>
+                mark_type_head_angles(mut plan, ty.span),
+            blood.SurfaceTypeKind.Closure { params, .. } => {
+                mark_closure_type_pipes(mut plan, surface, ty.span, params)
+                mark_closure_type_parens(mut plan, ty.span)
             }
             _ => (),
         }
