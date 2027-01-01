@@ -216,3 +216,13 @@ Keep raw arg bytes for path commands ([`apps/btoml/main.blood`](../apps/btoml/ma
 - **Config:** manifest-root `blood-lint.json` takes `{"lexicon": true}` (naming rules in [`std_naming.blood`](../compiler/lint/std_naming.blood), non-test paths outside `blood`/`blood.*`), `{"blood_repo": true}` (Blood-repo path rules, `multi_letter_generic` on `std/`, and `unwired_export` folder skips), `{"cache_keys": true}` (compiler cache keys), `{"affine": ["<decl>"]}` (skip `unmarked_copy`), and `{"allow": ["<rule>"]}`.
 - **Autofix:** `blood lint --fix` edits only named targets (`FILE|DIR|PKG`; whole tree if bare), validated in memory, leaving unrelated dirty files alone. Rewrites stay explicit (`blood lint --fix`; `blood rewrite (--to VERSION | --pass NAME | RULES.blood)`, Linux/macOS), never silent.
 - **Governance (target):** defaults cover real bugs/obvious waste only; `lexicon` stays a 1-line opt-in (on here and companion repos); shareable declarative rule packs come from pinned `package.blood` pkgs (no raw URLs/procedural plugins). The four shrinking `.tsv` ratchets (`dual-accept`, `folder-shape`, `std-silent-clone`, `symbol`) retire after shadow-testing merge-tip diffs on `(rule, def, occurrence)` (`tools/docs-budget.tsv` stays), then hardcoded path gates and `Advice`.
+
+## 8. Formatting
+
+`blood fmt` is the canonical source formatter; [`compiler/print/format/`](../compiler/print/format/) owns it.
+
+- Four-space indentation, one declaration/statement per line, canonical spacing around operators and punctuation, and a 100-column soft limit (lists/chains wrap at the margin; longer literals and comments stay intact).
+- Token-conserving: comments, doc attachment, literals, blank-line presence, and line endings are preserved; a candidate is accepted only after verifying identical tokens, parsed structure, and idempotence.
+- Unparseable input is refused per file (with the byte offset), never rewritten; other files continue.
+- Preview is the default (unified diffs, nothing written); pass `--apply` to write changed files. `--check` lists changed paths for CI and exits 1 when any file would change (2 on any error).
+- Targets are existing `.blood` files, directories (recursive, skipping `target`/`.git` and treating `package.blood`/`workspace.blood` manifests as data), or workspace filters/globs; bare `blood fmt` formats every workspace source.

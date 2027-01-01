@@ -1,0 +1,330 @@
+/// `blood fmt [PATH|GLOB...] [--check | --apply]`: canonical source formatting over explicit
+/// files/directories or workspace-discovered `.blood` sources, using the verified formatter in
+/// `compiler/print/format/`. Preview prints unified diffs; `--apply` writes changed files;
+/// `--check` lists changed paths and exits 1 when any would change; per-file refusals report an
+/// error and leave other files running. `--json` emits the `FmtSummaryJson` shape directly.
+namespace blood.drive;
+
+@derive(std.Json)
+priv struct FmtFileJson {
+    pub path: str
+    @std.Json(omit_empty: true)
+    pub diff: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct FmtErrorJson {
+    pub path: str
+    pub message: str
+}
+
+@derive(std.Json)
+priv struct FmtSummaryJson {
+    pub ok: bool
+    pub applied: bool
+    pub files_scanned: u64
+    pub files: Vec<FmtFileJson>
+    pub errors: Vec<FmtErrorJson>
+}
+
+priv struct FmtOptions {
+    priv paths: Vec<str>
+    priv check: bool
+    priv apply: Apply
+    priv root_override: Option<str> = Option<str>.None
+}
+
+priv struct FmtTarget {
+    priv disk_path: str
+    priv display: str
+}
+
+priv struct FmtTargetError {
+    priv path: str
+    priv message: str
+}
+
+priv fn fmt_join_disk(root: str, rel: str) -> str {
+    if root == "" || root == "." { return rel.clone() }
+    if root.ends_with("/") { return "$root$rel" }
+    "$root/$rel"
+}
+
+/// The filesystem kind of `path`, following symlinks, or `None` when it does not exist or cannot
+/// be stat'ed.
+priv fn fmt_path_kind(path: str) -> Option<std.sys.FileKind> needs { std.os.Libc } {
+    provide { std.sys.SystemFs } {
+        let got: Option<std.sys.FileKind> = try {
+            let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+            Option.Some(st.kind)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+        }
+        got
+    }
+}
+
+/// Collect every regular `.blood` source file under `dir_path`, recursively, in sorted name
+/// order and skipping directory names `target` and `.git` (plus `package.blood`/`workspace.blood`
+/// manifests, which are data, not formatter inputs); symlinks are not followed.
+priv fn fmt_walk_dir(dir_path: str, mut out: Vec<str>) needs { std.os.Libc } {
+    let entries = try { std.os.list_dir(dir_path)? } catch {
+        std.os.Errno { .. } => return
+    }
+    entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering { a.name.cmp(b.name) })
+    for e in entries {
+        if e.name == "." || e.name == ".." { continue }
+        let child = if dir_path == "." || dir_path == "" { e.name.clone() } else { "$dir_path/${e.name}" }
+        if e.kind is std.sys.FileKind.Dir {
+            if e.name == "target" || e.name == ".git" { continue }
+            fmt_walk_dir(child, mut out)
+        } else if e.kind is std.sys.FileKind.File {
+            if e.name == "package.blood" || e.name == "workspace.blood" { continue }
+            if e.name.ends_with(".blood") { out.push(child) }
+        }
+    }
+}
+
+/// Resolve CLI targets to deduplicated, deterministically sorted files. Existing files must end
+/// in `.blood`; existing directories are walked; every other target is a workspace filter/glob
+/// matched against discovered sources. Only workspace-dependent targets may require a manifest
+/// root.
+priv fn fmt_resolve_targets(
+    mut disk: blood.drive_core.Disk,
+    paths: [str],
+    root_override: Option<str>,
+) -> Result<Vec<FmtTarget>, FmtTargetError> needs { std.os.Libc } {
+    let kinds: Vec<Option<std.sys.FileKind>> = Vec.with_capacity<Option<std.sys.FileKind>>(paths.len())
+    let needs_ws = paths.len() == 0u64
+    for p in paths {
+        let k = fmt_path_kind(p)
+        match k {
+            Option.Some(fk) => {
+                if !((fk is std.sys.FileKind.File) || (fk is std.sys.FileKind.Dir)) { needs_ws = true }
+            }
+            Option.None => needs_ws = true,
+        }
+        kinds.push(k)
+    }
+    let root = ""
+    let ws_files: Vec<str> = []
+    if needs_ws {
+        root = match root_override {
+            Option.Some(r) => r.clone(),
+            Option.None => match blood.drive_core.pkg_root_above(mut disk, ".", .GitRepo) {
+                Option.Some(r) => r,
+                Option.None => return .Err(FmtTargetError {
+                    path: "",
+                    message: "no workspace.blood or package.blood found; run inside a Blood workspace",
+                }),
+            },
+        }
+        let sources = try { blood.drive_core.pkg_local_sources(mut disk, root.clone(), [])? } catch {
+            err => return .Err(FmtTargetError { path: root.clone(), message: qv2_workspace_fault_text(err) })
+        }
+        ws_files = sources.files
+    }
+    let targets: Vec<FmtTarget> = []
+    if needs_ws && paths.len() == 0u64 {
+        for i in 0..ws_files.len() {
+            let rel = ws_files[i].clone()
+            targets.push(FmtTarget {
+                disk_path: fmt_join_disk(root.clone(), rel.clone()),
+                display: rel.clone(),
+            })
+        }
+    }
+    for i in 0..paths.len() {
+        let raw = paths[i].clone()
+        let kind = kinds[i].clone()
+        match kind {
+            Option.Some(fk) => {
+                if fk is std.sys.FileKind.File {
+                    if !raw.ends_with(".blood") {
+                        return .Err(FmtTargetError { path: raw.clone(), message: "not a .blood source file" })
+                    }
+                    let key = cli_path_key(raw)
+                    targets.push(FmtTarget { disk_path: key.clone(), display: key })
+                } else {
+                    let dir_key = cli_path_key(raw)
+                    let found: Vec<str> = []
+                    fmt_walk_dir(dir_key.clone(), mut found)
+                    for path in found {
+                        targets.push(FmtTarget { disk_path: path.clone(), display: path.clone() })
+                    }
+                }
+            }
+            Option.None => {
+                let matched = false
+                for rel in ws_files {
+                    if q_path_matches(rel.clone(), [raw.clone()]) {
+                        matched = true
+                        targets.push(FmtTarget {
+                            disk_path: fmt_join_disk(root.clone(), rel.clone()),
+                            display: rel.clone(),
+                        })
+                    }
+                }
+                if !matched {
+                    return .Err(FmtTargetError { path: raw.clone(), message: "matches no workspace source" })
+                }
+            }
+        }
+    }
+    targets.sort_by(|a: FmtTarget, b: FmtTarget| -> std.Ordering { a.display.cmp(b.display) })
+    let unique: Vec<FmtTarget> = []
+    let seen: Set<str> = Set.new<str>()
+    for t in targets {
+        let key = cli_path_key(t.disk_path.clone())
+        if seen.contains(key.clone()) { continue }
+        let _ = seen.insert(key)
+        unique.push(FmtTarget { disk_path: t.disk_path.clone(), display: t.display.clone() })
+    }
+    .Ok(unique)
+}
+
+priv fn fmt_refusal_message(reason: blood.print.format.FormatRefusal) -> str {
+    match reason {
+        blood.print.format.FormatRefusal.LexError { at } => "lex error at byte $at"
+        blood.print.format.FormatRefusal.ParseError { at } => "parse error at byte $at"
+        blood.print.format.FormatRefusal.TokensChanged => "internal verification failed: tokens changed"
+        blood.print.format.FormatRefusal.SyntaxChanged => "internal verification failed: syntax changed"
+        blood.print.format.FormatRefusal.NotIdempotent => "internal verification failed: result is not idempotent"
+        blood.print.format.FormatRefusal.InvalidRange => "internal verification failed: invalid range"
+    }
+}
+
+priv fn fmt_target_error(
+    fmt: blood.diag.RenderFormat,
+    err: FmtTargetError,
+    applied: bool,
+) -> blood.diag.Rendered {
+    if fmt is blood.diag.RenderFormat.Json {
+        let errors: Vec<FmtErrorJson> = [
+            FmtErrorJson { path: err.path.clone(), message: err.message.clone() },
+        ]
+        return blood.diag.Rendered.json(
+            FmtSummaryJson {
+                ok: false,
+                applied,
+                files_scanned: 0u64,
+                files: [],
+                errors,
+            },
+            2,
+        )
+    }
+    let sp = k2_sanitize_terminal_text(err.path.clone(), false)
+    let sm = k2_sanitize_terminal_text(err.message.clone(), false)
+    let line = if sp != "" { "$sp: $sm" } else { sm }
+    blood.diag.Rendered { text: "fmt: $line\n", code: 2u8 }
+}
+
+priv fn run_fmt(
+    mut disk: blood.drive_core.Disk,
+    fmt: blood.diag.RenderFormat,
+    opts: FmtOptions,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    let write_back = (opts.apply is Apply.Commit) && !opts.check
+    let targets = match fmt_resolve_targets(mut disk, opts.paths.view_of(), opts.root_override.clone()) {
+        .Ok(list) => list,
+        .Err(err) => return fmt_target_error(fmt, err, write_back),
+    }
+    let files: Vec<FmtFileJson> = []
+    let errors: Vec<FmtErrorJson> = []
+    let out_text = ""
+    let files_scanned: u64 = 0u64
+    let changed_count: u64 = 0u64
+    for t in targets {
+        files_scanned = files_scanned + 1u64
+        let bytes = try { blood.drive_core.disk_read(mut disk, t.disk_path.clone())? } catch {
+            std.NotFound { .. } => {
+                errors.push(FmtErrorJson { path: t.display.clone(), message: "cannot read file: not found" })
+                continue
+            }
+            blood.drive_core.IoFailed { code, .. } => {
+                errors.push(FmtErrorJson { path: t.display.clone(), message: "cannot read file (errno $code)" })
+                continue
+            }
+        }
+        let src: str = try { std.bytes.to_str(bytes.view_of())?.clone() } catch {
+            std.Malformed { .. } => {
+                errors.push(FmtErrorJson { path: t.display.clone(), message: "not valid UTF-8" })
+                continue
+            }
+        }
+        match blood.print.format.format_source(src.clone()) {
+            .Unchanged => ()
+            .Formatted { text } => {
+                let patch: Option<str> = if write_back || opts.check {
+                    .None
+                } else {
+                    .Some(format_rewrite_diff(t.display.clone(), src.clone(), text.clone()))
+                }
+                if write_back {
+                    try { blood.drive_core.disk_replace(mut disk, t.disk_path.clone(), std.bytes.of_str(text.clone()))? } catch {
+                        blood.drive_core.IoFailed { code, .. } => {
+                            errors.push(FmtErrorJson { path: t.display.clone(), message: "cannot write file (errno $code)" })
+                            continue
+                        }
+                    }
+                    changed_count = changed_count + 1u64
+                    files.push(FmtFileJson { path: t.display.clone(), diff: .None })
+                } else {
+                    changed_count = changed_count + 1u64
+                    files.push(FmtFileJson { path: t.display.clone(), diff: patch.clone() })
+                    if opts.check {
+                        let sp = k2_sanitize_terminal_text(t.display.clone(), false)
+                        out_text.push("$sp\n")
+                    } else if patch is Option.Some(p) {
+                        let safe = k2_sanitize_terminal_text(p, true)
+                        out_text.push(safe)
+                        if safe.len() > 0u64 && safe.byte(safe.len() - 1u64) != '\n' { out_text.push("\n") }
+                    }
+                }
+            }
+            .Refused { reason } => {
+                errors.push(FmtErrorJson { path: t.display.clone(), message: fmt_refusal_message(reason) })
+            }
+        }
+    }
+    let ok = errors.len() == 0u64
+    let code: u8 = if !ok { 2u8 } else if opts.check && changed_count > 0u64 { 1u8 } else { 0u8 }
+    if fmt is blood.diag.RenderFormat.Json {
+        return blood.diag.Rendered.json(
+            FmtSummaryJson { ok, applied: write_back, files_scanned, files, errors },
+            code,
+        )
+    }
+    for e in errors {
+        let sp = k2_sanitize_terminal_text(e.path.clone(), false)
+        let sm = k2_sanitize_terminal_text(e.message.clone(), false)
+        if sp != "" { out_text.push("fmt: $sp: $sm\n") } else { out_text.push("fmt: $sm\n") }
+    }
+    let noun = if changed_count == 1u64 { "file" } else { "files" }
+    if opts.check {
+        out_text.push("$changed_count $noun would change.\n")
+    } else if write_back {
+        out_text.push("$changed_count $noun changed.\n")
+    } else if changed_count == 0u64 {
+        out_text.push("0 files would change.\n")
+    } else {
+        out_text.push("$changed_count $noun would change. Nothing written (re-run with --apply).\n")
+    }
+    blood.diag.Rendered { text: out_text, code }
+}
+
+priv fn exec_fmt(
+    mut disk: blood.drive_core.Disk,
+    inv: CliInvocation,
+    paths: Vec<str>,
+    check: bool,
+    apply: Apply,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    run_fmt(mut disk, inv.format, FmtOptions {
+        paths: paths.clone(),
+        check,
+        apply,
+        root_override: Option<str>.None,
+    })
+}

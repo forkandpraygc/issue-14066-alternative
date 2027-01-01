@@ -1,0 +1,309 @@
+/// CLI execution tests for `blood fmt`: preview, check, apply, targets, JSON, and exit codes.
+namespace blood.drive;
+
+priv fn fmt_put(root: str, rel: str, text: str) needs { std.sys.Fs } {
+    let full = "$root/$rel"
+    let parent = std.path.parent(full) ?? ""
+    if parent != "" { std.sys.Fs.make_dir_all(parent) ?? () }
+    std.sys.Fs.write(full, std.bytes.of_str(text)) ?? ()
+}
+
+priv fn fmt_read(root: str, rel: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("$root/$rel") ?? []
+    try { std.bytes.to_str(raw.view_of())?.clone() } catch { std.Malformed { .. } => "" }
+}
+
+priv fn fmt_run(
+    mut disk: blood.drive_core.Disk,
+    fmt: blood.diag.RenderFormat,
+    opts: FmtOptions,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    run_fmt(mut disk, fmt, opts)
+}
+
+priv fn fmt_fixture(ws: str) needs { std.sys.Fs } {
+    fmt_put(ws, "workspace.blood", "Workspace { members: [\"src\"] }\n")
+    fmt_put(ws, "src/package.blood", "Package { name: \"src\" }\n")
+    fmt_put(ws, "src/a.blood", "fn a() { 1 }")
+    fmt_put(ws, "src/b.blood", "fn b() {\n    2\n}\n")
+}
+
+test "fmt CLI previews diffs by default and writes nothing" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = blood.drive_core.scratch_work_dir("blood-fmt-preview")?
+        defer { run_remove_tree_quiet(root) }
+        let ws = "$root/ws"
+        fmt_fixture(ws)
+        let disk = blood.drive_core.system_disk()
+        let out = fmt_run(mut disk, .Compact, FmtOptions {
+            paths: [], check: false, apply: .DryRun, root_override: .Some(ws.clone()),
+        })
+        assert out.code == 0
+        assert out.text.contains("--- src/a.blood")
+        assert out.text.contains("+++ src/a.blood")
+        assert out.text.contains("@@")
+        assert out.text.contains("-fn a() { 1 }")
+        assert out.text.contains("+fn a() {")
+        assert out.text.contains("1 file would change. Nothing written (re-run with --apply).")
+        assert !out.text.contains("b.blood")
+        assert fmt_read(ws, "src/a.blood") == "fn a() { 1 }"
+    }
+}
+
+test "fmt CLI --apply writes changed verified files and skips unchanged" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = blood.drive_core.scratch_work_dir("blood-fmt-apply")?
+        defer { run_remove_tree_quiet(root) }
+        let ws = "$root/ws"
+        fmt_fixture(ws)
+        let disk = blood.drive_core.system_disk()
+        let out = fmt_run(mut disk, .Compact, FmtOptions {
+            paths: [], check: false, apply: .Commit, root_override: .Some(ws.clone()),
+        })
+        assert out.code == 0
+        assert out.text.contains("1 file changed.")
+        assert !out.text.contains("--- ")
+        assert fmt_read(ws, "src/a.blood") == "fn a() {\n    1\n}\n"
+        assert fmt_read(ws, "src/b.blood") == "fn b() {\n    2\n}\n"
+        let again = fmt_run(mut disk, .Compact, FmtOptions {
+            paths: [], check: false, apply: .Commit, root_override: .Some(ws.clone()),
+        })
+        assert again.code == 0
+        assert again.text.contains("0 files changed.")
+    }
+}
+
+test "fmt CLI --check exits 1 on changes, 0 on clean, and 2 with errors" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = blood.drive_core.scratch_work_dir("blood-fmt-check")?
+        defer { run_remove_tree_quiet(root) }
+        let disk = blood.drive_core.system_disk()
+        let ws = "$root/ws"
+        fmt_fixture(ws)
+        let check_out = fmt_run(mut disk, .Compact, FmtOptions {
+            paths: [], check: true, apply: .DryRun, root_override: .Some(ws.clone()),
+        })
+        assert check_out.code == 1
+        assert check_out.text.contains("src/a.blood")
+        assert !check_out.text.contains("--- src/a.blood")
+        assert check_out.text.contains("1 file would change.")
+        assert !check_out.text.contains("Nothing written")
+        assert fmt_read(ws, "src/a.blood") == "fn a() { 1 }"
+
+        let ws_clean = "$root/clean"
+        fmt_put(ws_clean, "workspace.blood", "Workspace { members: [\"src\"] }\n")
+        fmt_put(ws_clean, "src/package.blood", "Package { name: \"src\" }\n")
+        fmt_put(ws_clean, "src/b.blood", "fn b() {\n    2\n}\n")
+        let clean = fmt_run(mut disk, .Compact, FmtOptions {
+            paths: [], check: true, apply: .DryRun, root_override: .Some(ws_clean.clone()),
+        })
+        assert clean.code == 0
+        assert clean.text.contains("0 files would change.")
+        assert !clean.text.contains("src/b.blood")
+
+        let ws_err = "$root/err"
+        fmt_put(ws_err, "workspace.blood", "Workspace { members: [\"src\"] }\n")
+        fmt_put(ws_err, "src/package.blood", "Package { name: \"src\" }\n")
+        fmt_put(ws_err, "src/bad.blood", "fn bad( {\n")
+        fmt_put(ws_err, "src/a.blood", "fn a() { 1 }")
+        let preview = fmt_run(mut disk, .Compact, FmtOptions {
+            paths: [], check: false, apply: .DryRun, root_override: .Some(ws_err.clone()),
+        })
+        assert preview.code == 2
+        assert preview.text.contains("src/bad.blood")
+        assert preview.text.contains("parse error") && preview.text.contains("byte")
+        assert preview.text.contains("--- src/a.blood")
+        let chk = fmt_run(mut disk, .Compact, FmtOptions {
+            paths: [], check: true, apply: .DryRun, root_override: .Some(ws_err.clone()),
+        })
+        assert chk.code == 2
+        assert chk.text.contains("src/bad.blood")
+    }
+}
+
+test "fmt CLI resolves file, directory, workspace default, and glob targets" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = blood.drive_core.scratch_work_dir("blood-fmt-targets")?
+        defer { run_remove_tree_quiet(root) }
+        let ws = "$root/ws"
+        fmt_put(ws, "workspace.blood", "Workspace { members: [\"src\", \"other\"] }\n")
+        fmt_put(ws, "src/package.blood", "Package { name: \"src\" }\n")
+        fmt_put(ws, "other/package.blood", "Package { name: \"other\" }\n")
+        fmt_put(ws, "src/a.blood", "fn a() { 1 }")
+        fmt_put(ws, "src/b.blood", "fn b() { 2 }")
+        fmt_put(ws, "other/c.blood", "fn c() { 3 }")
+        fmt_put(ws, "target/ignored.blood", "fn t() { 4 }")
+        fmt_put(ws, "notes.txt", "hello\n")
+        let disk = blood.drive_core.system_disk()
+
+        let file_out = fmt_run(mut disk, .Compact, FmtOptions {
+            paths: ["$ws/src/a.blood"], check: false, apply: .DryRun,
+            root_override: .Some(ws.clone()),
+        })
+        assert file_out.code == 0
+        assert file_out.text.contains("src/a.blood")
+        assert !file_out.text.contains("src/b.blood") && !file_out.text.contains("other/c.blood")
+        assert file_out.text.contains("1 file would change.")
+
+        let dir_out = fmt_run(mut disk, .Compact, FmtOptions {
+            paths: ["$ws/src"], check: false, apply: .DryRun,
+            root_override: .Some(ws.clone()),
+        })
+        assert dir_out.code == 0
+        assert dir_out.text.contains("src/a.blood") && dir_out.text.contains("src/b.blood")
+        assert !dir_out.text.contains("other/c.blood")
+        assert dir_out.text.contains("2 files would change.")
+
+        let bare = fmt_run(mut disk, .Compact, FmtOptions {
+            paths: [], check: false, apply: .DryRun, root_override: .Some(ws.clone()),
+        })
+        assert bare.code == 0
+        assert bare.text.contains("src/a.blood") && bare.text.contains("src/b.blood")
+        assert bare.text.contains("other/c.blood")
+        assert !bare.text.contains("target/ignored.blood")
+        assert bare.text.contains("3 files would change.")
+
+        let glob_out = fmt_run(mut disk, .Compact, FmtOptions {
+            paths: ["other/*.blood"], check: false, apply: .DryRun,
+            root_override: .Some(ws.clone()),
+        })
+        assert glob_out.code == 0
+        assert glob_out.text.contains("other/c.blood")
+        assert !glob_out.text.contains("src/a.blood")
+        assert glob_out.text.contains("1 file would change.")
+
+        let unmatched = fmt_run(mut disk, .Compact, FmtOptions {
+            paths: ["missing/*.blood"], check: false, apply: .DryRun,
+            root_override: .Some(ws.clone()),
+        })
+        assert unmatched.code == 2
+        assert unmatched.text.contains("missing/*.blood")
+
+        let non_blood = fmt_run(mut disk, .Compact, FmtOptions {
+            paths: ["$ws/notes.txt"], check: false, apply: .DryRun,
+            root_override: .Some(ws.clone()),
+        })
+        assert non_blood.code == 2
+        assert non_blood.text.contains("notes.txt")
+
+        let mem = blood.drive_core.mem_files()
+        let no_ws = run_fmt(mut mem, .Compact, FmtOptions {
+            paths: [], check: false, apply: .DryRun, root_override: .None,
+        })
+        assert no_ws.code == 2
+        assert no_ws.text.contains("no workspace.blood or package.blood found; run inside a Blood workspace")
+    }
+}
+
+test "fmt CLI reports parse refusals per file and continues" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = blood.drive_core.scratch_work_dir("blood-fmt-refuse")?
+        defer { run_remove_tree_quiet(root) }
+        let ws = "$root/ws"
+        fmt_put(ws, "workspace.blood", "Workspace { members: [\"src\"] }\n")
+        fmt_put(ws, "src/package.blood", "Package { name: \"src\" }\n")
+        fmt_put(ws, "src/bad.blood", "fn bad( {\n")
+        fmt_put(ws, "src/a.blood", "fn a() { 1 }")
+        let disk = blood.drive_core.system_disk()
+        let out = fmt_run(mut disk, .Compact, FmtOptions {
+            paths: [], check: false, apply: .DryRun, root_override: .Some(ws.clone()),
+        })
+        assert out.code == 2
+        assert out.text.contains("src/bad.blood")
+        assert out.text.contains("parse error") && out.text.contains("byte")
+        assert out.text.contains("--- src/a.blood")
+    }
+}
+
+test "fmt CLI --json emits the summary shape and exit codes" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = blood.drive_core.scratch_work_dir("blood-fmt-json")?
+        defer { run_remove_tree_quiet(root) }
+        let disk = blood.drive_core.system_disk()
+
+        let ws = "$root/preview"
+        fmt_fixture(ws)
+        let prev = fmt_run(mut disk, .Json, FmtOptions {
+            paths: [], check: false, apply: .DryRun, root_override: .Some(ws.clone()),
+        })
+        assert prev.code == 0
+        assert prev.text.contains("\"ok\":true") && prev.text.contains("\"applied\":false")
+        let pv: std.json.Value = std.json.decode<std.json.Value>(prev.text)?
+        assert pv.get("ok")? == std.json.Value.Bool { value: true }
+        assert pv.get("applied")? == std.json.Value.Bool { value: false }
+        assert pv.get("files_scanned")? == std.json.Value.from_u64(2u64)
+        let pfiles: std.json.Value = pv.get("files")?
+        assert pfiles.len() == 1u64
+        let pfirst: std.json.Value = pfiles.at(0u64)?
+        assert pfirst.get("path")? == std.json.Value.Str { value: "src/a.blood" }
+        let pdiff: std.json.Value = pfirst.get("diff")?
+        assert pdiff.is_str()
+        let perr: std.json.Value = pv.get("errors")?
+        assert perr is std.json.Value.List { .. } && perr.len() == 0u64
+
+        let ws_apply = "$root/apply"
+        fmt_fixture(ws_apply)
+        let applied = fmt_run(mut disk, .Json, FmtOptions {
+            paths: [], check: false, apply: .Commit, root_override: .Some(ws_apply.clone()),
+        })
+        assert applied.code == 0
+        assert !applied.text.contains("\"diff\"")
+        let av: std.json.Value = std.json.decode<std.json.Value>(applied.text)?
+        assert av.get("ok")? == std.json.Value.Bool { value: true }
+        assert av.get("applied")? == std.json.Value.Bool { value: true }
+        let afiles: std.json.Value = av.get("files")?
+        assert afiles.len() == 1u64
+        let afirst: std.json.Value = afiles.at(0u64)?
+        assert afirst.get("path")? == std.json.Value.Str { value: "src/a.blood" }
+        assert afirst.get_view("diff") is Option.None
+
+        let ws_check = "$root/check"
+        fmt_fixture(ws_check)
+        let checked = fmt_run(mut disk, .Json, FmtOptions {
+            paths: [], check: true, apply: .DryRun, root_override: .Some(ws_check.clone()),
+        })
+        assert checked.code == 1
+        assert !checked.text.contains("\"diff\"")
+        let cv: std.json.Value = std.json.decode<std.json.Value>(checked.text)?
+        assert cv.get("ok")? == std.json.Value.Bool { value: true }
+        assert cv.get("applied")? == std.json.Value.Bool { value: false }
+        let cfiles: std.json.Value = cv.get("files")?
+        assert cfiles.len() == 1u64
+
+        let ws_err = "$root/err"
+        fmt_put(ws_err, "workspace.blood", "Workspace { members: [\"src\"] }\n")
+        fmt_put(ws_err, "src/package.blood", "Package { name: \"src\" }\n")
+        fmt_put(ws_err, "src/bad.blood", "fn bad( {\n")
+        fmt_put(ws_err, "src/a.blood", "fn a() { 1 }")
+        let errored = fmt_run(mut disk, .Json, FmtOptions {
+            paths: [], check: false, apply: .DryRun, root_override: .Some(ws_err.clone()),
+        })
+        assert errored.code == 2
+        let ev: std.json.Value = std.json.decode<std.json.Value>(errored.text)?
+        assert ev.get("ok")? == std.json.Value.Bool { value: false }
+        let efiles: std.json.Value = ev.get("files")?
+        assert efiles.len() == 1u64
+        let eerr: std.json.Value = ev.get("errors")?
+        assert eerr.len() == 1u64
+        let efirst: std.json.Value = eerr.at(0u64)?
+        assert efirst.get("path")? == std.json.Value.Str { value: "src/bad.blood" }
+        let emsg: std.json.Value = efirst.get("message")?
+        assert emsg.is_str()
+        let msg = emsg.as_str() ?? ""
+        assert msg.contains("parse error") && msg.contains("byte")
+    }
+}
+
+test "fmt CLI --check exit 1 is a non-error while other failures are errors" {
+    assert cli_exit_is_non_error(Command.Fmt { paths: [], check: true, apply: .DryRun }, 1u8)
+    assert !cli_exit_is_non_error(Command.Fmt { paths: [], check: false, apply: .DryRun }, 1u8)
+    assert !cli_exit_is_non_error(Command.Fmt { paths: [], check: false, apply: .Commit }, 1u8)
+    assert !cli_exit_is_non_error(Command.Fmt { paths: [], check: true, apply: .DryRun }, 2u8)
+    assert cli_exit_is_non_error(Command.Fmt { paths: [], check: true, apply: .DryRun }, 0u8)
+}

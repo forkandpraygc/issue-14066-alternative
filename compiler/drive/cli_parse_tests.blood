@@ -819,7 +819,7 @@ test "cli_parse: blood <verb> -h prints that verb's synopsis, never the everyday
     let text = render_cli_error(CliError.VerbHelpRequested { verb: "test" })
     assert text.contains("usage: blood test") && !text.contains("bench      statistical")
     assert try { let _ = pa(["help", "--all"])?; false } catch { e => e is CliError.HelpAllRequested }
-    assert cli_usage().split("\n").len() <= 19
+    assert cli_usage().split("\n").len() <= 20
 }
 
 test "cli_parse: --color and --no-color follow last-flag-wins before and after verb, stop at --, and validate values" {
@@ -2607,7 +2607,6 @@ test "cli_parse: blood help <verb> resolves VerbHelpRequested, rejects mixes/ext
     for row in [
         ("init", "did you mean 'blood new'?"),
         ("doc", "did you mean 'blood show --docs'?"),
-        ("fmt", "formatting is not implemented yet"),
         ("add", "did you mean 'blood pkg add'?"),
     ] {
         assert verb_spec(row.0) is Option.None && retired_verb_hint(row.0) is Option.None
@@ -3957,4 +3956,28 @@ test "cli_parse: build validates --wasm-stack-size syntax, bounds, target, and c
     let bh = verb_help("build")
     assert has_flag_token(bh, "--wasm-stack-size")
     assert bh.contains("1048576") && bh.contains("4294901760") && bh.contains("16 MiB") && bh.contains("fixed 1 MiB emitter limit")
+}
+
+test "cli_parse: blood fmt parses paths, --check, --apply and refuses both" {
+    match pa(["fmt", "src/a.blood", "pkg/*.blood"])?.cmd {
+        Command.Fmt { paths, check, apply } => {
+            assert paths == ["src/a.blood", "pkg/*.blood"]
+            assert !check && apply is Apply.DryRun
+        }
+        _ => assert false
+    }
+    match pa(["fmt", "--check", "a.blood"])?.cmd {
+        Command.Fmt { check, apply, .. } => assert check && apply is Apply.DryRun,
+        _ => assert false
+    }
+    match pa(["fmt", "a.blood", "--apply"])?.cmd {
+        Command.Fmt { check, apply, .. } => assert !check && apply is Apply.Commit,
+        _ => assert false
+    }
+    assert try { let _ = pa(["fmt", "--check", "--apply"])?; false } catch { e => e is CliError.BadOperand { verb, arg: "--check", refusal: true, .. } && verb == "fmt" }
+    assert try { let _ = pa(["fmt", "--write"])?; false } catch { e => e is CliError.UnknownFlag { flag: "--write" } }
+    assert try { let _ = pa(["fmt", "--allow-dirty"])?; false } catch { e => e is CliError.UnknownFlag { flag: "--allow-dirty" } }
+    assert verb_spec("fmt") is .Some(VerbSpec { kind: .Fmt, store_policy: .NoStore, supports_json: true, accepts_db: false, accepts_store_branch: false, accepts_frozen: false, .. })
+    let help = verb_help("fmt")
+    assert help.contains("[PATH|GLOB...]") && help.contains("--check") && help.contains("--apply")
 }
