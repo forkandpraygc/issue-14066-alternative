@@ -14,13 +14,12 @@ priv fn parity_max_columns(text: str) -> u64 {
     widest
 }
 
-/// Parses `printed` and, when every line fits the soft width, requires `format_source` to report
-/// it already canonical.
+/// Parses `printed`, requires every line to fit the soft width, and requires `format_source` to
+/// report it already canonical.
 priv fn parity_check_canonical(printed: str) fails { blood.Rejected } {
     let _ = blood.parse(printed)?
-    if parity_max_columns(printed) <= blood.print.LINE_WIDTH {
-        assert format_source(printed) is FormatOutcome.Unchanged
-    }
+    assert parity_max_columns(printed) <= blood.print.LINE_WIDTH
+    assert format_source(printed) is FormatOutcome.Unchanged
 }
 
 test "print parity: Def printer uses the shared indent and emits canonical within-width source" {

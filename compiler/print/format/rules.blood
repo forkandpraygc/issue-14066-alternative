@@ -107,8 +107,10 @@ priv fn needs_space(plan: LayoutPlan, prev_lex: u64, cur_lex: u64) -> bool {
     let prev_kind = lex_tok(plan.items, prev_lex) ?? return false
     let cur_kind = lex_tok(plan.items, cur_lex) ?? return false
     // A tagged format string (`html"..."`, `html.strict"..."`) must stay tight to its tag:
-    // the parser only reads `TaggedFormat` when the quote starts where the tag expression ends.
+    // the parser only reads `TaggedFormat` when the quote starts where a word/path tag
+    // expression ends. Other adjacent tokens (`x="a"`, `a+"b"`) keep canonical spacing.
     if cur_kind is blood.Tok.Quoted
+        && (prev_kind is blood.Tok.Word || token_is_value_name(plan, prev_lex))
         && plan.items[prev_lex].span.hi == plan.items[cur_lex].span.lo
     {
         return false

@@ -128,6 +128,9 @@ test "format source keeps contextual keyword path heads tight before dots" {
 test "format source keeps tagged format strings tight against their tag" {
     let src = "fn f() {\n    let a = html\"<p>hi</p>\"\n    let b = html.strict\"\"\n    let c = [html\"<b>x</b>\", html.strict\"<i>y</i>\"]\n    a && b && c\n}\n"
     assert fmt(src) == src
+    assert fmt("fn f() {\n    let x=\"a\"\n    x\n}\n") == "fn f() {\n    let x = \"a\"\n    x\n}\n"
+    assert fmt("fn f() {\n    a+\"b\"\n}\n") == "fn f() {\n    a + \"b\"\n}\n"
+    assert fmt("fn f() {\n    let x: str=\"a\"\n    x\n}\n") == "fn f() {\n    let x: str = \"a\"\n    x\n}\n"
 }
 
 test "format source keeps a struct update base on its own line when the source does" {
