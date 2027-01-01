@@ -21,6 +21,7 @@ priv struct FmtErrorJson {
 @derive(std.Json)
 priv struct FmtSummaryJson {
     pub ok: bool
+    pub verb: str
     pub applied: bool
     pub files_scanned: u64
     pub files: Vec<FmtFileJson>
@@ -52,6 +53,11 @@ priv fn fmt_join_disk(root: str, rel: str) -> str {
 
 /// The filesystem kind of `path`, following symlinks, or `None` when it does not exist or cannot
 /// be stat'ed.
+priv fn fmt_is_manifest_name(path: str) -> bool {
+    path == "package.blood" || path.ends_with("/package.blood")
+        || path == "workspace.blood" || path.ends_with("/workspace.blood")
+}
+
 priv fn fmt_path_kind(path: str) -> Option<std.sys.FileKind> needs { std.os.Libc } {
     provide { std.sys.SystemFs } {
         let got: Option<std.sys.FileKind> = try {
@@ -66,10 +72,14 @@ priv fn fmt_path_kind(path: str) -> Option<std.sys.FileKind> needs { std.os.Libc
 
 /// Collect every regular `.blood` source file under `dir_path`, recursively, in sorted name
 /// order and skipping directory names `target` and `.git` (plus `package.blood`/`workspace.blood`
-/// manifests, which are data, not formatter inputs); symlinks are not followed.
-priv fn fmt_walk_dir(dir_path: str, mut out: Vec<str>) needs { std.os.Libc } {
+/// manifests, which are data, not formatter inputs); symlinks are not followed. An unreadable
+/// directory is an explicit error, never a silent empty/partial walk.
+priv fn fmt_walk_dir(dir_path: str, mut out: Vec<str>) -> Result<(), FmtTargetError> needs { std.os.Libc } {
     let entries = try { std.os.list_dir(dir_path)? } catch {
-        std.os.Errno { .. } => return
+        std.os.Errno { code } => return .Err(FmtTargetError {
+            path: dir_path.clone(),
+            message: "cannot read directory (errno $code)",
+        })
     }
     entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering { a.name.cmp(b.name) })
     for e in entries {
@@ -77,12 +87,16 @@ priv fn fmt_walk_dir(dir_path: str, mut out: Vec<str>) needs { std.os.Libc } {
         let child = if dir_path == "." || dir_path == "" { e.name.clone() } else { "$dir_path/${e.name}" }
         if e.kind is std.sys.FileKind.Dir {
             if e.name == "target" || e.name == ".git" { continue }
-            fmt_walk_dir(child, mut out)
+            match fmt_walk_dir(child, mut out) {
+                .Ok(_) => ()
+                .Err(err) => return .Err(err),
+            }
         } else if e.kind is std.sys.FileKind.File {
-            if e.name == "package.blood" || e.name == "workspace.blood" { continue }
+            if fmt_is_manifest_name(e.name.clone()) { continue }
             if e.name.ends_with(".blood") { out.push(child) }
         }
     }
+    .Ok(())
 }
 
 /// Resolve CLI targets to deduplicated, deterministically sorted files. Existing files must end
@@ -140,15 +154,24 @@ priv fn fmt_resolve_targets(
         match kind {
             Option.Some(fk) => {
                 if fk is std.sys.FileKind.File {
-                    if !raw.ends_with(".blood") {
-                        return .Err(FmtTargetError { path: raw.clone(), message: "not a .blood source file" })
-                    }
                     let key = cli_path_key(raw)
+                    if fmt_is_manifest_name(key.clone()) {
+                        return .Err(FmtTargetError {
+                            path: key.clone(),
+                            message: "manifest files are not formattable Blood sources",
+                        })
+                    }
+                    if !key.ends_with(".blood") {
+                        return .Err(FmtTargetError { path: key.clone(), message: "not a .blood source file" })
+                    }
                     targets.push(FmtTarget { disk_path: key.clone(), display: key })
                 } else {
                     let dir_key = cli_path_key(raw)
                     let found: Vec<str> = []
-                    fmt_walk_dir(dir_key.clone(), mut found)
+                    match fmt_walk_dir(dir_key.clone(), mut found) {
+                        .Ok(_) => ()
+                        .Err(err) => return .Err(err),
+                    }
                     for path in found {
                         targets.push(FmtTarget { disk_path: path.clone(), display: path.clone() })
                     }
@@ -206,6 +229,7 @@ priv fn fmt_target_error(
         return blood.diag.Rendered.json(
             FmtSummaryJson {
                 ok: false,
+                verb: "fmt",
                 applied,
                 files_scanned: 0u64,
                 files: [],
@@ -292,7 +316,7 @@ priv fn run_fmt(
     let code: u8 = if !ok { 2u8 } else if opts.check && changed_count > 0u64 { 1u8 } else { 0u8 }
     if fmt is blood.diag.RenderFormat.Json {
         return blood.diag.Rendered.json(
-            FmtSummaryJson { ok, applied: write_back, files_scanned, files, errors },
+            FmtSummaryJson { ok, verb: "fmt", applied: write_back, files_scanned, files, errors },
             code,
         )
     }

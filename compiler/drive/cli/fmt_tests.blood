@@ -190,6 +190,14 @@ test "fmt CLI resolves file, directory, workspace default, and glob targets" {
         assert non_blood.code == 2
         assert non_blood.text.contains("notes.txt")
 
+        let manifest_target = fmt_run(mut disk, .Compact, FmtOptions {
+            paths: ["$ws/src/package.blood"], check: false, apply: .DryRun,
+            root_override: .Some(ws.clone()),
+        })
+        assert manifest_target.code == 2
+        assert manifest_target.text.contains("package.blood")
+        assert manifest_target.text.contains("manifest files are not formattable Blood sources")
+
         let mem = blood.drive_core.mem_files()
         let no_ws = run_fmt(mut mem, .Compact, FmtOptions {
             paths: [], check: false, apply: .DryRun, root_override: .None,
@@ -236,6 +244,7 @@ test "fmt CLI --json emits the summary shape and exit codes" {
         assert prev.text.contains("\"ok\":true") && prev.text.contains("\"applied\":false")
         let pv: std.json.Value = std.json.decode<std.json.Value>(prev.text)?
         assert pv.get("ok")? == std.json.Value.Bool { value: true }
+        assert pv.get("verb")? == std.json.Value.Str { value: "fmt" }
         assert pv.get("applied")? == std.json.Value.Bool { value: false }
         assert pv.get("files_scanned")? == std.json.Value.from_u64(2u64)
         let pfiles: std.json.Value = pv.get("files")?
@@ -256,6 +265,7 @@ test "fmt CLI --json emits the summary shape and exit codes" {
         assert !applied.text.contains("\"diff\"")
         let av: std.json.Value = std.json.decode<std.json.Value>(applied.text)?
         assert av.get("ok")? == std.json.Value.Bool { value: true }
+        assert av.get("verb")? == std.json.Value.Str { value: "fmt" }
         assert av.get("applied")? == std.json.Value.Bool { value: true }
         let afiles: std.json.Value = av.get("files")?
         assert afiles.len() == 1u64
@@ -272,6 +282,7 @@ test "fmt CLI --json emits the summary shape and exit codes" {
         assert !checked.text.contains("\"diff\"")
         let cv: std.json.Value = std.json.decode<std.json.Value>(checked.text)?
         assert cv.get("ok")? == std.json.Value.Bool { value: true }
+        assert cv.get("verb")? == std.json.Value.Str { value: "fmt" }
         assert cv.get("applied")? == std.json.Value.Bool { value: false }
         let cfiles: std.json.Value = cv.get("files")?
         assert cfiles.len() == 1u64
@@ -287,6 +298,7 @@ test "fmt CLI --json emits the summary shape and exit codes" {
         assert errored.code == 2
         let ev: std.json.Value = std.json.decode<std.json.Value>(errored.text)?
         assert ev.get("ok")? == std.json.Value.Bool { value: false }
+        assert ev.get("verb")? == std.json.Value.Str { value: "fmt" }
         let efiles: std.json.Value = ev.get("files")?
         assert efiles.len() == 1u64
         let eerr: std.json.Value = ev.get("errors")?
@@ -297,6 +309,52 @@ test "fmt CLI --json emits the summary shape and exit codes" {
         assert emsg.is_str()
         let msg = emsg.as_str() ?? ""
         assert msg.contains("parse error") && msg.contains("byte")
+    }
+}
+
+test "fmt CLI reports unreadable directories as errors" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = blood.drive_core.scratch_work_dir("blood-fmt-unreadable")?
+        defer { run_remove_tree_quiet(root) }
+        let ws = "$root/ws"
+        fmt_put(ws, "scan/a.blood", "fn a() { 1 }")
+        fmt_put(ws, "scan/locked/inside.blood", "fn x() { 1 }")
+        let locked = "$ws/scan/locked"
+        let lock_cmd = std.sys.Command { args: ["0111", locked.clone()], ..std.sys.command("chmod") }
+        let _ = provide { std.sys.SystemProcess } { std.sys.Process.run_status(lock_cmd)? }
+        defer {
+            let thaw = std.sys.Command { args: ["0755", locked.clone()], ..std.sys.command("chmod") }
+            let _ = (try { provide { std.sys.SystemProcess } { std.sys.Process.run_status(thaw)? } }).ok()
+        }
+        let readable = try { let _ = std.os.list_dir(locked.clone())?; true } catch { std.os.Errno { .. } => false }
+        if readable { return }
+        let disk = blood.drive_core.system_disk()
+        let nested = fmt_run(mut disk, .Compact, FmtOptions {
+            paths: ["$ws/scan"], check: false, apply: .DryRun, root_override: .Some(ws.clone()),
+        })
+        assert nested.code == 2
+        assert nested.text.contains("scan/locked") && nested.text.contains("cannot read directory")
+        let direct = fmt_run(mut disk, .Compact, FmtOptions {
+            paths: ["$ws/scan/locked"], check: false, apply: .DryRun,
+            root_override: .Some(ws.clone()),
+        })
+        assert direct.code == 2
+        assert direct.text.contains("scan/locked") && direct.text.contains("cannot read directory")
+        let as_json = fmt_run(mut disk, .Json, FmtOptions {
+            paths: ["$ws/scan/locked"], check: false, apply: .DryRun,
+            root_override: .Some(ws.clone()),
+        })
+        assert as_json.code == 2
+        let jv: std.json.Value = std.json.decode<std.json.Value>(as_json.text)?
+        assert jv.get("ok")? == std.json.Value.Bool { value: false }
+        assert jv.get("verb")? == std.json.Value.Str { value: "fmt" }
+        let jerrs: std.json.Value = jv.get("errors")?
+        assert jerrs.len() == 1u64
+        let j0: std.json.Value = jerrs.at(0u64)?
+        let jpath: std.json.Value = j0.get("path")?
+        let jp = jpath.as_str() ?? ""
+        assert jp.contains("scan/locked")
     }
 }
 

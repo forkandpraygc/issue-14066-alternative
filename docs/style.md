@@ -225,4 +225,4 @@ Keep raw arg bytes for path commands ([`apps/btoml/main.blood`](../apps/btoml/ma
 - Token-conserving: comments, doc attachment, literals, blank-line presence, and line endings are preserved; a candidate is accepted only after verifying identical tokens, parsed structure, and idempotence.
 - Unparseable input is refused per file (with the byte offset), never rewritten; other files continue.
 - Preview is the default (unified diffs, nothing written); pass `--apply` to write changed files. `--check` lists changed paths for CI and exits 1 when any file would change (2 on any error).
-- Targets are existing `.blood` files, directories (recursive, skipping `target`/`.git` and treating `package.blood`/`workspace.blood` manifests as data), or workspace filters/globs; bare `blood fmt` formats every workspace source.
+- Targets are existing `.blood` files, directories (recursive, skipping `target`/`.git` and treating `package.blood`/`workspace.blood` manifests as data), or workspace filters/globs; bare `blood fmt` formats every workspace source. Explicitly naming a manifest file is a usage error (code 2).
