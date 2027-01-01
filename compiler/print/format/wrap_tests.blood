@@ -110,6 +110,12 @@ test "wrap regression: match and closure statements keep tail on its own line" {
     assert wrap_fmt(c_src) == c_want
 }
 
+test "wrap regression: a multi-statement brace closure breaks its tail onto its own line" {
+    let src = "fn f() {\n    v.col(\"s\") { v =>\n        g(1)\n        h(2)\n    }\n}\n"
+    let want = "fn f() {\n    v.col(\"s\") {\n        v =>\n        g(1)\n        h(2)\n    }\n}\n"
+    assert wrap_fmt(src) == want
+}
+
 test "wrap regression: comment before body brace stays parseable" {
     let src = "fn f() -> u64 // note\n{\n    1\n}\n"
     assert wrap_fmt(src) == src

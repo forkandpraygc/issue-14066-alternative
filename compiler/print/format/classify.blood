@@ -552,6 +552,22 @@ priv fn construct_item_spans(
     out
 }
 
+/// Span of a trailing `..base` struct update, starting at its `..` token; `None` when the
+/// update expression is not preceded by a range token.
+priv fn construct_update_span(
+    plan: LayoutPlan,
+    surface: blood.Surface,
+    update: Option<blood.SurfaceExprId>,
+) -> Option<blood.TextSpan> {
+    let Option.Some(u) = update else { return Option.None }
+    let usp = expr_span(surface, u)
+    let base_ord = tok_exact(plan.toks, usp.lo) ?? return Option.None
+    let dot_ord = tok_prev(base_ord) ?? return Option.None
+    let dot_lex = plan.toks.lex[dot_ord]
+    if !lex_is_punct(plan.items, dot_lex, blood.Punct.Range) { return Option.None }
+    Option.Some(blood.TextSpan { lo: plan.toks.starts[dot_ord], hi: usp.hi })
+}
+
 priv fn mark_construct_items(
     mut plan: LayoutPlan,
     surface: blood.Surface,
@@ -568,6 +584,12 @@ priv fn mark_construct_items(
     let open_lex = open_raw.to_u64()
     if close_lex > open_lex + 1u64 { mark_group_pair(mut plan, open_lex, close_lex) }
     let spans = construct_item_spans(plan, surface, fields)
+    // A newline-suppressed `..base` after a field value parses as a range expression, so the
+    // update base is a delimited item whose own line break must be preserved like any field.
+    match construct_update_span(plan, surface, update) {
+        Option.Some(uspan) => spans.push(uspan),
+        Option.None => (),
+    }
     mark_delimited_items(mut plan, open_lex, close_lex, spans)
 }
 
@@ -1290,6 +1312,15 @@ priv fn effective_expr_lex_bounds(
     Option.Some((plan.toks.lex[lo_ord], plan.toks.lex[hi_ord]))
 }
 
+/// The expression's own span after peeling whole-expression wrapper parens (a parenthesized
+/// `(match .. { })`, `(try .. catch { })`, or `(P { .. })` keeps its braces inside the parens,
+/// so brace-delimited structure must be located on this inner span).
+priv fn effective_expr_span(plan: LayoutPlan, surface: blood.Surface, index: u64) -> blood.TextSpan {
+    let bounds = effective_expr_lex_bounds(plan, surface, index) ?? return surface.exprs[index].span
+    let (lo, hi) = bounds
+    blood.TextSpan { lo: plan.items[lo].span.lo, hi: plan.items[hi].span.hi }
+}
+
 /// Mark every whole-expression wrapper paren pair of one expression as a fitting group.
 priv fn mark_expr_parens(mut plan: LayoutPlan, surface: blood.Surface, index: u64) {
     if index >= surface.exprs.len() { return }
@@ -1404,6 +1435,17 @@ priv fn mark_binary_chains(mut plan: LayoutPlan, surface: blood.Surface) {
     }
 }
 
+/// Whether breaking before the dot at `dot_lex` would start a new dot-literal statement
+/// (`.Upper` or `.{`, matching the parser's `expr_dot_literal_ahead`) instead of continuing the
+/// member chain.
+priv fn dot_break_splits_literal(items: Vec<blood.FormatLexItem>, dot_lex: u64) -> bool {
+    let next = next_token_lex(items, dot_lex) ?? return false
+    let it = items[next]
+    let kind = lex_tok(items, next) ?? return false
+    let tok = blood.LexToken { text: it.text.clone(), kind, span: it.span, newline: it.newline }
+    blood.is_dot_literal_member(tok) || kind is blood.Tok.Punct { p: blood.Punct.LBrace }
+}
+
 /// Mark member/call chains at their outermost postfix expression and mark break dots.
 priv fn mark_member_chains(mut plan: LayoutPlan, surface: blood.Surface) {
     let n = surface.exprs.len()
@@ -1476,7 +1518,9 @@ priv fn mark_member_chains(mut plan: LayoutPlan, surface: blood.Surface) {
         plan.chain_closes[bounds.1] = plan.chain_closes[bounds.1] + 1u32
         let k: u64 = 1u64
         while k < dots.len() {
-            plan.chain_break[dots[k]] = 2u8
+            if !dot_break_splits_literal(plan.items, dots[k]) {
+                plan.chain_break[dots[k]] = 2u8
+            }
             k = k + 1u64
         }
     }
@@ -1494,9 +1538,10 @@ priv fn annotate(mut plan: LayoutPlan, surface: blood.Surface) {
     let brace_closure_blocks = closure_brace_blocks(surface)
     for i in 0..surface.exprs.len() {
         let e = surface.exprs[i]
+        let espan = effective_expr_span(plan, surface, i)
         match e.kind {
             blood.SurfaceExprKind.Block { stmts, tail } => {
-                mark_leading_block(mut plan, e.span)
+                mark_leading_block(mut plan, espan)
                 for stmt in stmts {
                     let sp = expr_span(surface, stmt)
                     mark_break_at(mut plan, sp.lo)
@@ -1504,7 +1549,11 @@ priv fn annotate(mut plan: LayoutPlan, surface: blood.Surface) {
                 match tail {
                     Option.Some(t) => {
                         let sp = expr_span(surface, t)
-                        if sp.lo > e.span.lo && sp.hi > sp.lo && brace_closure_blocks[i] == 0u8 {
+                        // A brace closure keeps its lone tail on the params' line (`{ x => x }`),
+                        // but once it has preceding statements the tail is a new statement line.
+                        if sp.lo > e.span.lo && sp.hi > sp.lo
+                            && (brace_closure_blocks[i] == 0u8 || stmts.len() > 0u64)
+                        {
                             mark_break_at(mut plan, sp.lo)
                         }
                     }
@@ -1516,16 +1565,16 @@ priv fn annotate(mut plan: LayoutPlan, surface: blood.Surface) {
             blood.SurfaceExprKind.Defer { body, .. } => mark_body_break(mut plan, surface, body),
             blood.SurfaceExprKind.Errdefer { body, .. } => mark_body_break(mut plan, surface, body),
             blood.SurfaceExprKind.Match { arms, .. } =>
-                mark_arm_list(mut plan, surface, e.span, arms, false),
+                mark_arm_list(mut plan, surface, espan, arms, false),
             blood.SurfaceExprKind.Try { arms, pass_on, .. } =>
-                mark_arm_list(mut plan, surface, e.span, arms, pass_on),
-            blood.SurfaceExprKind.All { arms } => mark_simple_arms(mut plan, surface, e.span, arms),
-            blood.SurfaceExprKind.Race { arms, .. } => mark_simple_arms(mut plan, surface, e.span, arms),
+                mark_arm_list(mut plan, surface, espan, arms, pass_on),
+            blood.SurfaceExprKind.All { arms } => mark_simple_arms(mut plan, surface, espan, arms),
+            blood.SurfaceExprKind.Race { arms, .. } => mark_simple_arms(mut plan, surface, espan, arms),
             blood.SurfaceExprKind.Path { .. } => mark_path_head(mut plan, e.span.lo),
             blood.SurfaceExprKind.Unary { .. } => mark_unary_start(mut plan, e.span.lo),
             blood.SurfaceExprKind.Lit { .. } => mark_unary_start(mut plan, e.span.lo),
             blood.SurfaceExprKind.Closure { params, body, .. } => {
-                mark_closure_pipes(mut plan, surface, e.span, body)
+                mark_closure_pipes(mut plan, surface, espan, body)
                 let _ = params
             }
             blood.SurfaceExprKind.Call { type_args, args, .. } => {
@@ -1546,7 +1595,7 @@ priv fn annotate(mut plan: LayoutPlan, surface: blood.Surface) {
                 mark_expr_items(mut plan, e.span, blood.Punct.LBracket, blood.Punct.RBracket, spans)
             }
             blood.SurfaceExprKind.Construct { fields, update, .. } =>
-                mark_construct_items(mut plan, surface, e.span, fields, update),
+                mark_construct_items(mut plan, surface, espan, fields, update),
             blood.SurfaceExprKind.Provide { items, .. } => mark_provide_items(mut plan, surface, items),
             _ => (),
         }

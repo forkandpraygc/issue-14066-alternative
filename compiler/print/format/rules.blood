@@ -106,6 +106,13 @@ priv fn question_is_prefix(plan: LayoutPlan, q_lex: u64) -> bool {
 priv fn needs_space(plan: LayoutPlan, prev_lex: u64, cur_lex: u64) -> bool {
     let prev_kind = lex_tok(plan.items, prev_lex) ?? return false
     let cur_kind = lex_tok(plan.items, cur_lex) ?? return false
+    // A tagged format string (`html"..."`, `html.strict"..."`) must stay tight to its tag:
+    // the parser only reads `TaggedFormat` when the quote starts where the tag expression ends.
+    if cur_kind is blood.Tok.Quoted
+        && plan.items[prev_lex].span.hi == plan.items[cur_lex].span.lo
+    {
+        return false
+    }
     let prev_generic = plan.generic[prev_lex] != 0u8
     let cur_generic = plan.generic[cur_lex] != 0u8
     let prev_generic_close = prev_generic
@@ -116,6 +123,13 @@ priv fn needs_space(plan: LayoutPlan, prev_lex: u64, cur_lex: u64) -> bool {
         || token_is_value_name(plan, prev_lex)
     let prev_pipe_close = plan.pipe_close[prev_lex] != 0u8
 
+    // Generic closers kept apart in the source (`> >` or `> >>`) must not touch: joining them
+    // re-lexes as one `>>`/`>>>` token, changing the token sequence and parser split points.
+    if punct_eq(prev_kind, blood.Punct.Gt)
+        && (punct_eq(cur_kind, blood.Punct.Gt) || punct_eq(cur_kind, blood.Punct.Shr))
+    {
+        return true
+    }
     // Angle brackets already classified as generic are tight on both sides.
     if cur_generic { return false }
     // Closers.
@@ -212,17 +226,24 @@ priv fn pop_block_frame(mut b: DocBuild) {
 }
 
 /// Finish the current delimiter group content frame and push its `Group` document to the parent.
-priv fn close_group_frame(mut b: DocBuild, close_lex: u64, close_text: str, brace: bool) {
+priv fn close_group_frame(
+    mut b: DocBuild, close_lex: u64, close_text: str, pad: LineKind, space_before_close: bool,
+) {
     if b.frames.len() <= 1u64 { return }
     let frame = b.frames.pop() ?? return
-    let pad = if brace { LineKind.Space } else { LineKind.Soft }
     let doc: Doc = if frame.parts.len() == 0u64 {
         Doc.text(close_text)
     } else {
         let inner: Vec<Doc> = []
         inner.push(Doc.line(pad))
         for p in frame.parts { inner.push(p.clone()) }
-        let close_kind = if frame.saw_comment { LineKind.Hard } else { pad }
+        let close_kind = if frame.saw_comment {
+            LineKind.Hard
+        } else if space_before_close {
+            LineKind.Space
+        } else {
+            pad
+        }
         Doc.group([
             Doc.indent(inner),
             Doc.line(close_kind),
@@ -450,7 +471,13 @@ priv fn process_lex(mut b: DocBuild, plan: LayoutPlan, lex: u64) {
             Option.Some(p) => p is blood.Punct.RBrace,
             Option.None => false,
         }
-        close_group_frame(mut b, lex, item.text, brace)
+        let pad = if brace { LineKind.Space } else { LineKind.Soft }
+        let space_before_close = !brace && b.line_open
+            && match b.prev_tok {
+                Option.Some(prev) => needs_space(plan, prev, lex),
+                Option.None => false,
+            }
+        close_group_frame(mut b, lex, item.text, pad, space_before_close)
         close_chain_frames(mut b, plan.chain_closes[lex])
         after_token(mut b, plan, lex)
         return

@@ -45,6 +45,17 @@ test "wrap breaks long binary chains before the operator" {
     assert chain_fmt(mixed_nested_src) == mixed_nested_want
 }
 
+test "wrap regression: a chain break never precedes an uppercase or brace dot-literal member" {
+    let call_src = "fn f() {\n    blood.drive_core.DefId.bound(blood.ingest.Lineage { hi: 1u64, lo: 2u64 }, \"app.helper\", rt_hash(2u64))\n}\n"
+    let call_want = "fn f() {\n    blood.drive_core.DefId\n        .bound(blood.ingest.Lineage { hi: 1u64, lo: 2u64 }, \"app.helper\", rt_hash(2u64))\n}\n"
+    assert chain_fmt(call_src) == call_want
+    assert chain_fmt(call_want) == call_want
+    let let_src = "fn f() {\n    let callee = blood.drive_core.DefId.bound(blood.ingest.Lineage { hi: 1u64, lo: 2u64 }, \"app.helper\", rt_hash(2u64))\n}\n"
+    let let_want = "fn f() {\n    let callee =\n        blood.drive_core.DefId\n            .bound(blood.ingest.Lineage { hi: 1u64, lo: 2u64 }, \"app.helper\", rt_hash(2u64))\n}\n"
+    assert chain_fmt(let_src) == let_want
+    assert chain_fmt(let_want) == let_want
+}
+
 test "wrap breaks long member and call chains before the dot" {
     let chain_src = "fn f() {\n    receiver.first_chain_step_handler().second_chain_step_handler(argument_name).third_chain_step_handler()\n}\n"
     let chain_want = "fn f() {\n    receiver.first_chain_step_handler()\n        .second_chain_step_handler(argument_name)\n        .third_chain_step_handler()\n}\n"
