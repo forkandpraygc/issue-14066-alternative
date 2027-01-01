@@ -92,7 +92,7 @@ priv fn fmt_walk_dir(dir_path: str, mut out: Vec<str>) -> Result<(), FmtTargetEr
                 .Err(err) => return .Err(err),
             }
         } else if e.kind is std.sys.FileKind.File {
-            if fmt_is_manifest_name(e.name.clone()) { continue }
+            if fmt_is_manifest_name(e.name) { continue }
             if e.name.ends_with(".blood") { out.push(child) }
         }
     }
@@ -133,7 +133,7 @@ priv fn fmt_resolve_targets(
                 }),
             },
         }
-        let sources = try { blood.drive_core.pkg_local_sources(mut disk, root.clone(), [])? } catch {
+        let sources = try { blood.drive_core.pkg_local_sources(mut disk, root, [])? } catch {
             err => return .Err(FmtTargetError { path: root.clone(), message: qv2_workspace_fault_text(err) })
         }
         ws_files = sources.files
@@ -143,14 +143,14 @@ priv fn fmt_resolve_targets(
         for i in 0..ws_files.len() {
             let rel = ws_files[i].clone()
             targets.push(FmtTarget {
-                disk_path: fmt_join_disk(root.clone(), rel.clone()),
+                disk_path: fmt_join_disk(root, rel),
                 display: rel.clone(),
             })
         }
     }
     for i in 0..paths.len() {
         let raw = paths[i].clone()
-        let kind = kinds[i].clone()
+        let kind = kinds[i]
         match kind {
             Option.Some(fk) => {
                 if fk is std.sys.FileKind.File {
@@ -180,10 +180,10 @@ priv fn fmt_resolve_targets(
             Option.None => {
                 let matched = false
                 for rel in ws_files {
-                    if q_path_matches(rel.clone(), [raw.clone()]) {
+                    if q_path_matches(rel, [raw.clone()]) {
                         matched = true
                         targets.push(FmtTarget {
-                            disk_path: fmt_join_disk(root.clone(), rel.clone()),
+                            disk_path: fmt_join_disk(root, rel),
                             display: rel.clone(),
                         })
                     }
@@ -198,7 +198,7 @@ priv fn fmt_resolve_targets(
     let unique: Vec<FmtTarget> = []
     let seen: Set<str> = Set.new<str>()
     for t in targets {
-        let key = cli_path_key(t.disk_path.clone())
+        let key = cli_path_key(t.disk_path)
         if seen.contains(key.clone()) { continue }
         let _ = seen.insert(key)
         unique.push(FmtTarget { disk_path: t.disk_path.clone(), display: t.display.clone() })
@@ -250,7 +250,7 @@ priv fn run_fmt(
     opts: FmtOptions,
 ) -> blood.diag.Rendered needs { std.os.Libc } {
     let write_back = (opts.apply is Apply.Commit) && !opts.check
-    let targets = match fmt_resolve_targets(mut disk, opts.paths.view_of(), opts.root_override.clone()) {
+    let targets = match fmt_resolve_targets(mut disk, opts.paths.view_of(), opts.root_override) {
         .Ok(list) => list,
         .Err(err) => return fmt_target_error(fmt, err, write_back),
     }
@@ -261,7 +261,7 @@ priv fn run_fmt(
     let changed_count: u64 = 0u64
     for t in targets {
         files_scanned = files_scanned + 1u64
-        let bytes = try { blood.drive_core.disk_read(mut disk, t.disk_path.clone())? } catch {
+        let bytes = try { blood.drive_core.disk_read(mut disk, t.disk_path)? } catch {
             std.NotFound { .. } => {
                 errors.push(FmtErrorJson { path: t.display.clone(), message: "cannot read file: not found" })
                 continue
@@ -277,16 +277,16 @@ priv fn run_fmt(
                 continue
             }
         }
-        match blood.print.format.format_source(src.clone()) {
+        match blood.print.format.format_source(src) {
             .Unchanged => ()
             .Formatted { text } => {
                 let patch: Option<str> = if write_back || opts.check {
                     .None
                 } else {
-                    .Some(format_rewrite_diff(t.display.clone(), src.clone(), text.clone()))
+                    .Some(format_rewrite_diff(t.display, src, text))
                 }
                 if write_back {
-                    try { blood.drive_core.disk_replace(mut disk, t.disk_path.clone(), std.bytes.of_str(text.clone()))? } catch {
+                    try { blood.drive_core.disk_replace(mut disk, t.disk_path, std.bytes.of_str(text))? } catch {
                         blood.drive_core.IoFailed { code, .. } => {
                             errors.push(FmtErrorJson { path: t.display.clone(), message: "cannot write file (errno $code)" })
                             continue
